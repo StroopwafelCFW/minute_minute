@@ -17,7 +17,7 @@ export TARGET		:=	minute
 export BUILD		?=	debug
 
 R_SOURCES			:=	
-SOURCES				:=	source source/fatfs externals/inih
+SOURCES				:=	source source/fatfs source/usb externals/inih
 
 R_INCLUDES			:=	
 INCLUDES 			:=	source source/fatfs externals/inih
@@ -33,7 +33,7 @@ CFLAGS			:=	-g -std=c11 -Os \
 					-fomit-frame-pointer -fdata-sections -ffunction-sections \
 					$(ARCH) -nostartfiles
 
-CFLAGS			+=	$(INCLUDE) -D_GNU_SOURCE -DCAN_HAZ_IRQ -fno-builtin-printf -Wno-nonnull -Werror=implicit -DNAND_WRITE_ENABLED
+CFLAGS			+=	$(INCLUDE) -D_GNU_SOURCE -DCAN_HAZ_IRQ -fno-builtin-printf -Wno-nonnull -Werror=implicit -DNAND_WRITE_ENABLED -DMINUTE_USB_STORAGE
 
 CXXFLAGS		:=	$(CFLAGS) -fno-rtti -fno-exceptions
 

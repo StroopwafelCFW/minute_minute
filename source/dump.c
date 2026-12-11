@@ -38,6 +38,9 @@
 
 #include "smc.h"
 #include "crypto.h"
+#ifdef MINUTE_USB_STORAGE
+#include "usbstorage.h"
+#endif
 #include "irq.h"
 #include "memory.h"
 #include "sha.h"
@@ -1253,6 +1256,20 @@ int _dump_restore_mlc(u32 base)
     return 0;
 }
 
+// File based dumps only need a mounted sdmc:, which may also be USB storage.
+// Raw sector dumps (MLC, rednand) stay SD only.
+static bool dump_fat_storage_ready(void)
+{
+    sdcard_ack_card();
+    if(sdcard_check_card() == SDMMC_INSERTED)
+        return true;
+#ifdef MINUTE_USB_STORAGE
+    if(sdcard_check_card() == SDMMC_NO_CARD && usbstor_present())
+        return true;
+#endif
+    return false;
+}
+
 int _dump_slc_raw(u32 bank, int boot1_only)
 {
     #define PAGES_PER_ITERATION (0x10)
@@ -1260,8 +1277,7 @@ int _dump_slc_raw(u32 bank, int boot1_only)
 
     static u8 file_buf[PAGES_PER_ITERATION][PAGE_SIZE + PAGE_SPARE_SIZE];
 
-    sdcard_ack_card();
-    if(sdcard_check_card() != SDMMC_INSERTED) {
+    if(!dump_fat_storage_ready()) {
         printf("SD card is not initialized.\n");
         return -1;
     }
@@ -1403,8 +1419,7 @@ int _dump_restore_slc_raw(u32 bank, int boot1_only, bool nand_test)
     static u8 page_buf[PAGE_STRIDE] ALIGNED(64);
     static u8 file_buf[FILE_BUF_SIZE];
 
-    sdcard_ack_card();
-    if(sdcard_check_card() != SDMMC_INSERTED) {
+    if(!dump_fat_storage_ready()) {
         printf("SD card is not initialized.\n");
         return -1;
     }
@@ -1656,8 +1671,7 @@ int _dump_restore_slc_img(u32 bank, int boot1_only)
 
     static u8 file_buf[FILE_BUF_SIZE];
 
-    sdcard_ack_card();
-    if(sdcard_check_card() != SDMMC_INSERTED) {
+    if(!dump_fat_storage_ready()) {
         printf("SD card is not initialized.\n");
         return -1;
     }

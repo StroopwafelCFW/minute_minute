@@ -54,6 +54,9 @@
 #include "rednand.h"
 #include "isfshax_patch.h"
 #include "usb.h"
+#ifdef MINUTE_USB_STORAGE
+#include "usbstorage.h"
+#endif
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -838,6 +841,16 @@ u32 _main(void *base)
 #endif
     sdcard_init();
     printf("sdcard_init finished\n");
+#ifdef MINUTE_USB_STORAGE
+    // no SD card: use a USB mass storage device as sdmc: instead
+    if(sdcard_check_card() == SDMMC_NO_CARD){
+        printf("No SD card, trying USB storage...\n");
+        if(!usbstor_init()){
+            int res = ELM_Mount();
+            printf("Mounting USB storage returned %d\n", res);
+        }
+    }
+#endif
 #ifdef MEASURE_TIME
     sd_end = read32(LT_TIMER);
     u32 ini_start = read32(LT_TIMER);
@@ -981,7 +994,11 @@ u32 _main(void *base)
     }
 
 #ifndef FASTBOOT
-    if(sdcard_check_card() == SDMMC_NO_CARD){
+    if(sdcard_check_card() == SDMMC_NO_CARD
+#ifdef MINUTE_USB_STORAGE
+            && !usbstor_present()
+#endif
+    ){
         printf("No SD card inserted!\n");
         isfs_init(ISFSVOL_SLC);
         DIR* dir = opendir(slc_plugin_dir);
@@ -1095,6 +1112,11 @@ skip_menu:
     printf("Shutting down SD card...\n");
     ELM_Unmount();
     sdcard_exit();
+#ifdef MINUTE_USB_STORAGE
+    // leave the EHCIs reset so IOSU starts from a clean state
+    printf("Shutting down USB...\n");
+    usbstor_exit();
+#endif
 #endif //!FASTBOOT
 
 

@@ -16,8 +16,43 @@
 #include "sdcard.h"
 #include "sdhc.h"
 #include "utils.h"
+#ifdef MINUTE_USB_STORAGE
+#include "usbstorage.h"
+#endif
 
 static u8 buffer[SDMMC_DEFAULT_BLOCKLEN * SDHC_BLOCK_COUNT_MAX] ALIGNED(32);
+
+/*
+ * The single "sdmc:" volume is backed by the SD card when one is inserted,
+ * otherwise by a USB mass storage device (if usbstor_init() found one).
+ * The backend is picked in disk_initialize(), i.e. on every mount.
+ */
+enum disk_backend {
+    DISK_SD,
+#ifdef MINUTE_USB_STORAGE
+    DISK_USB,
+#endif
+};
+
+static enum disk_backend backend = DISK_SD;
+
+static int backend_read(DWORD sector, UINT count, BYTE *buf)
+{
+#ifdef MINUTE_USB_STORAGE
+    if (backend == DISK_USB)
+        return usbstor_read(sector, count, buf);
+#endif
+    return sdcard_read(sector, count, buf);
+}
+
+static int backend_write(DWORD sector, UINT count, BYTE *buf)
+{
+#ifdef MINUTE_USB_STORAGE
+    if (backend == DISK_USB)
+        return usbstor_write(sector, count, buf);
+#endif
+    return sdcard_write(sector, count, buf);
+}
 
 /*-----------------------------------------------------------------------*/
 /* Get Disk Status                                                       */
@@ -28,6 +63,11 @@ DSTATUS disk_status (
 )
 {
     (void)pdrv;
+
+#ifdef MINUTE_USB_STORAGE
+    if (backend == DISK_USB)
+        return usbstor_present() ? 0 : STA_NODISK;
+#endif
 
     switch(sdcard_check_card()) {
         case SDMMC_INSERTED:
@@ -49,9 +89,18 @@ DSTATUS disk_initialize (
     BYTE pdrv               /* Physical drive number to identify the drive */
 )
 {
-    if (sdcard_check_card() == SDMMC_NO_CARD)
+    if (sdcard_check_card() == SDMMC_NO_CARD) {
+#ifdef MINUTE_USB_STORAGE
+        if (usbstor_present()) {
+            backend = DISK_USB;
+            return 0;
+        }
+#endif
+        backend = DISK_SD;
         return STA_NODISK;
+    }
 
+    backend = DISK_SD;
     sdcard_ack_card();
     return disk_status(pdrv);
 }
@@ -74,7 +123,7 @@ DRESULT disk_read (
     while(count) {
         u32 work = min(count, SDHC_BLOCK_COUNT_MAX);
 
-        if(sdcard_read(sector, work, buffer) != 0)
+        if(backend_read(sector, work, buffer) != 0)
             return RES_ERROR;
 
         memcpy(buff, buffer, work * SDMMC_DEFAULT_BLOCKLEN);
@@ -108,7 +157,7 @@ DRESULT disk_write (
 
         memcpy(buffer, buff, work * SDMMC_DEFAULT_BLOCKLEN);
 
-        if(sdcard_write(sector, work, buffer) != 0)
+        if(backend_write(sector, work, buffer) != 0)
             return RES_ERROR;
 
         sector += work;
@@ -148,6 +197,12 @@ DRESULT disk_ioctl (
     }
 
     if (cmd == GET_SECTOR_COUNT) {
+#ifdef MINUTE_USB_STORAGE
+        if (backend == DISK_USB) {
+            *(u32*)buff = usbstor_num_sectors();
+            return RES_OK;
+        }
+#endif
         int sectors = sdcard_get_card_info()->num_sectors;
         if(sectors < 0) return RES_ERROR;
         *(u32*)buff = sectors;

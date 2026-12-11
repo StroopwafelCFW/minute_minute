@@ -19,6 +19,9 @@
 #include "memory.h"
 #include "gpio.h"
 #include "elm.h"
+#ifdef MINUTE_USB_STORAGE
+#include "usbstorage.h"
+#endif
 
 #include "latte.h"
 
@@ -49,6 +52,11 @@ static volatile int sdcard_async_busy = 0;
 
 static int sdcard_is_busy(void)
 {
+#ifdef MINUTE_USB_STORAGE
+    // a (re)attach remounts sdmc:, which may be backed by USB storage
+    if (usbstor_busy())
+        return 1;
+#endif
     return sdcard_busy || sdcard_async_busy;
 }
 
@@ -122,6 +130,14 @@ void sdcard_attach(sdmmc_chipset_handle_t handle)
         }
 #endif
     }
+
+#ifdef MINUTE_USB_STORAGE
+    // no SD card (anymore): fall back to USB storage for sdmc:
+    if (!card.inserted && usbstor_present()) {
+        int res = ELM_Mount();
+        printf("Mounting USB storage returned %d\n", res);
+    }
+#endif
 }
 
 void sdcard_abort(void) {

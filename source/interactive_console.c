@@ -26,6 +26,10 @@
 #include "sha.h"
 #include "asic.h"
 #include "ppc.h"
+#ifdef MINUTE_USB_STORAGE
+#include "usbstorage.h"
+#include "elm.h"
+#endif
 
 #define INTCON_HISTORY_DEPTH (64)
 #define INTCON_COMMAND_MAX_LEN (256)
@@ -104,7 +108,63 @@ void intcon_delete()
 void intcon_show_help(void)
 {
     printf("Valid commands: exit, quit, reset, restart, shutdown, smc, peek, poke, set, clear, help, ?\n");
+#ifdef MINUTE_USB_STORAGE
+    printf("                usb init|mount|exit|read [lba]\n");
+#endif
 }
+
+#ifdef MINUTE_USB_STORAGE
+void intcon_usb_cmd(int argc, char** argv)
+{
+    if (argc < 2) {
+        goto usb_usage;
+    }
+
+    if (!strcmp(argv[1], "init")) {
+        if (usbstor_init()) {
+            printf("usb: no storage device\n");
+            return;
+        }
+        printf("usb: %lu sectors of %lu bytes\n",
+               (unsigned long)usbstor_num_sectors(), (unsigned long)usbstor_sector_size());
+    }
+    else if (!strcmp(argv[1], "mount")) {
+        int res = ELM_Mount();
+        printf("usb: mount returned %d\n", res);
+    }
+    else if (!strcmp(argv[1], "exit")) {
+        usbstor_exit();
+    }
+    else if (!strcmp(argv[1], "read")) {
+        u32 lba = argc > 2 ? strtoll(argv[2], NULL, 0) : 0;
+        u8* buf = memalign(32, USBSTOR_SECTOR_SIZE);
+        if (!buf)
+            return;
+        if (usbstor_read(lba, 1, buf)) {
+            printf("usb: read of sector %lu failed\n", (unsigned long)lba);
+        } else {
+            for (int i = 0; i < USBSTOR_SECTOR_SIZE; i++) {
+                if (i % 32 == 0) {
+                    printf("\n%03x:", i);
+                }
+                printf("%02x", buf[i]);
+            }
+            printf("\n");
+            if (lba == 0)
+                printf("usb: MBR signature %s\n",
+                       (buf[510] == 0x55 && buf[511] == 0xAA) ? "ok" : "missing");
+        }
+        free(buf);
+    }
+    else {
+        goto usb_usage;
+    }
+    return;
+
+usb_usage:
+    printf("Usage: usb init|mount|exit|read [lba]\n");
+}
+#endif
 
 void intcon_smc_cmd(int argc, char** argv)
 {
@@ -701,6 +761,11 @@ void intcon_handle_cmd(const char* pCmd)
     else if (!strcmp(cmd, "smc")) {
         intcon_smc_cmd(argc, argv);
     }
+#ifdef MINUTE_USB_STORAGE
+    else if (!strcmp(cmd, "usb")) {
+        intcon_usb_cmd(argc, argv);
+    }
+#endif
     else if (!strcmp(cmd, "peek") || !strcmp(cmd, "poke") || !strcmp(cmd, "set") || !strcmp(cmd, "clear") 
              || !strcmp(cmd, "peek16") || !strcmp(cmd, "poke16") || !strcmp(cmd, "set16") || !strcmp(cmd, "clear16")
              || !strcmp(cmd, "abifr") || !strcmp(cmd, "abifw")) {
