@@ -65,6 +65,7 @@ void dump_set_sata_type_8(void);
 static void _dump_delete_scfm(void);
 static void _dump_delete_scfm_slccmpt(void);
 static void _dump_delete_scfm_rednand(void);
+static void _dump_toggle_ivs(void);
 
 // Forward declaration for the menu callback
 void dump_print_mlc_info_menu(void);
@@ -107,6 +108,7 @@ menu menu_dump = {
             {"Restore redNAND MLC", &dump_restore_rednand},
             {"Sync SEEPROM boot1 versions with NAND", &dump_sync_seeprom_boot1_versions},
             {"Set SEEPROM SATA device type", &dump_set_sata_type},
+            {"Toggle ivs.bin", &_dump_toggle_ivs},
             {"Test SLC and Restore SLC.RAW", &dump_restore_test_slc_raw},
             {"Print SLC superblocks", &dump_print_slc_superblocks},
             {"Print MLC Info", &dump_print_mlc_info_menu},
@@ -242,7 +244,7 @@ static void print_sdmmc_card_info(const sdmmc_device_context_t* card_info, const
     printf("Product Revision (PRV): %d.%d\n", prv_major, prv_minor);
 
     size_t psn_off = is_sd?5:4;
-    printf("Product Serial Number (PSN) raw bytes: 0x%02X%02X%02X%02X\n", 
+    printf("Product Serial Number (PSN) raw bytes: 0x%02X%02X%02X%02X\n",
             cid[psn_off], cid[psn_off-1], cid[psn_off-2], cid[psn_off-3]);
 
     u8 mdt_month, mdt_year_offset;
@@ -759,8 +761,7 @@ void dump_sync_seeprom_boot1_versions(void)
     console_power_or_eject_to_return();
 }
 
-void _dump_set_sata_type(int new_sata)
-{
+static void _dump_update_seeprom(void (*modifier)(int), int value){
     seeprom_t crypt_verify;
     seeprom_t readback_verify;
 
@@ -774,31 +775,24 @@ void _dump_set_sata_type(int new_sata)
         goto ret;
     }
 
-    int needs_sync = 0;
-
-    u16 original_sata = seeprom_decrypted.bc.sata_device;
-    seeprom_decrypted.bc.sata_device = new_sata; // none TODO
-
-    seeprom_decrypted.bc_crc32 = crc32(&seeprom_decrypted.bc_size, seeprom_decrypted.bc_size - sizeof(u32));
-
     if (!mandatory_seeprom_otp_backups()) {
         printf("The mandatory SEEPROM/OTP backups are mandatory.\n");
         goto ret;
     }
     printf("Done making mandatory backups.\n");
 
+    modifier(value);
+    printf("Write these values to SEEPROM?\n");
+    if(console_abort_confirmation_power_no_eject_yes()){
+        crypto_read_seeprom(); // restore original values
+        return;
+    }
+
     if (!crypto_encrypt_verify_seeprom_ptr(&seeprom, &seeprom_decrypted)) {
         goto ret;
     }
     printf("Done verifying.\n");
 
-    {
-        printf("\n\nSEEPROM will be set to the following SATA devices:\n");
-        printf("Primary:   %u (%s) -> %u (%s)\n", original_sata, _dump_sata_type_str(original_sata), seeprom.bc.sata_device, _dump_sata_type_str(seeprom.bc.sata_device));
-        printf("Write these values to SEEPROM?\n");
-
-        if(console_abort_confirmation_power_no_eject_yes()) return;
-    }
 
     //seeprom_write(&seeprom.hw_params, (((u32)&seeprom.hw_params) - ((u32)&seeprom) / 2), 0x30/2);
     seeprom_write(&seeprom, 0, sizeof(seeprom)/2);
@@ -849,14 +843,37 @@ void _dump_set_sata_type(int new_sata)
         printf("\nDone.\n");
     }
 
-    menu_close();
-    console_power_or_eject_to_return();
-    return;
-
 ret:
     menu_close();
     console_power_or_eject_to_return();
     return;
+}
+
+static void _dump_seeprom_modify_sata_type(int new_sata){
+    u16 original_sata = seeprom_decrypted.bc.sata_device;
+    seeprom_decrypted.bc.sata_device = new_sata; // none TODO
+
+    seeprom_decrypted.bc_crc32 = crc32(&seeprom_decrypted.bc_size, seeprom_decrypted.bc_size - sizeof(u32));
+
+    printf("\n\nSEEPROM will be set to the following SATA devices:\n");
+    printf("Primary:   %u (%s) -> %u (%s)\n", original_sata, _dump_sata_type_str(original_sata), seeprom.bc.sata_device, _dump_sata_type_str(seeprom.bc.sata_device));
+}
+
+static void _dump_set_sata_type(int new_sata){
+    _dump_update_seeprom(_dump_seeprom_modify_sata_type, new_sata);
+}
+
+static void _dump_seeprom_toggle_ivsbin(){
+    const u16 FLAG_REAL_IVS_MASK = 0x10;
+    u16 original_ivs_config = seeprom_decrypted.external_key_status;
+    u16 new_ivs_config = original_ivs_config ^ FLAG_REAL_IVS_MASK;
+    printf("Changing IVS Config: 0x%X -> 0x%X\n", original_ivs_config, new_ivs_config);
+    printf("%s will be used\n", new_ivs_config & FLAG_REAL_IVS_MASK ? "SEEPROM IVS": "ivs.bin");
+    seeprom_decrypted.external_key_status = new_ivs_config;
+}
+
+static void _dump_toggle_ivs(){
+    _dump_update_seeprom(_dump_seeprom_toggle_ivsbin, 0);
 }
 
 void dump_set_sata_type(void)
@@ -1008,7 +1025,7 @@ void dump_restore_seeprom(void)
             if(console_abort_confirmation_power_no_eject_yes()) return;
         }
     }
-    
+
     seeprom_write(&to_write, 0, sizeof(to_write)/2);
     seeprom_read(&readback_verify, 0, sizeof(readback_verify)/2);
 
@@ -1187,7 +1204,7 @@ int _dump_restore_mlc(u32 base)
         printf("MLC: Aborting restore.\n");
         return -3;
     }
-    if(console_abort_confirmation_power_no_eject_yes()) 
+    if(console_abort_confirmation_power_no_eject_yes())
         return -4;
     printf("MLC: Continuing restore...\n");
 
@@ -1344,10 +1361,10 @@ void _dump_print_superblocks(int volume){
             continue;
         }
         int magic[2] = { *(int*)superblock->magic };
-        printf("Slot %d: generation: 0x%08X, magic: 0x%08X (%4s)\n", slot, 
+        printf("Slot %d: generation: 0x%08X, magic: 0x%08X (%4s)\n", slot,
                 superblock->generation, magic[0], magic);
         if(superblock->generation>=ISFSHAX_GENERATION_FIRST){
-            printf(" isfshax: gen: 0x%08X, genbase: 0x%08X, index: 0x%08X, magic: 0x%08X, slots: [0x%x, 0x%x, 0x%x, 0x%x]\n", 
+            printf(" isfshax: gen: 0x%08X, genbase: 0x%08X, index: 0x%08X, magic: 0x%08X, slots: [0x%x, 0x%x, 0x%x, 0x%x]\n",
             superblock->isfshax.generation, superblock->isfshax.generationbase,
             superblock->isfshax.index, superblock->isfshax.magic, *(u8*)(superblock->isfshax.slots),
             *(u8*)(superblock->isfshax.slots+1),*(u8*)(superblock->isfshax.slots+2),*(u8*)(superblock->isfshax.slots+3));
@@ -1419,7 +1436,7 @@ int _dump_restore_slc_raw(u32 bank, int boot1_only, bool nand_test)
         if(!isfs_slc_has_isfshax_installed() && !crypto_otp_is_de_Fused && !main_loaded_from_ptb && !boot1_only){
             printf("SLC Restore not allowed!\nNeither ISFShax nor defuse is detected\nSLC restore could brick the consolse.\n");
             return -5;
-        } 
+        }
         if(!crypto_otp_is_de_Fused && !main_loaded_from_ptb){
             printf("Defuse not detected. boot1 and ISFShax superblocks will be protected during restore\nISFShax Superblocks: ");
             ctx = isfs_get_volume(ISFSVOL_SLC);
@@ -1431,7 +1448,7 @@ int _dump_restore_slc_raw(u32 bank, int boot1_only, bool nand_test)
             boot1_copy_page = (seeprom_decrypted.boot1_copy_params.sector & 0xFFF) * 0x40;
             printf("boot1 pages: 0x%lX and 0x%lX\n", boot1_page, boot1_copy_page);
         }
-        
+
         break;
         case NAND_BANK_SLCCMPT: name = "SLCCMPT"; break;
         default: return -2;
@@ -1445,7 +1462,7 @@ int _dump_restore_slc_raw(u32 bank, int boot1_only, bool nand_test)
     else {
         sprintf(path, "BOOT1_%s.RAW", name);
     }
- 
+
     // Make sure the user is dedicated (and require a difficult button press)
     smc_get_events(); // Eat all existing events
     printf("Write sdmc:/%s to %s?\n", path, name);
@@ -1604,7 +1621,7 @@ int _dump_restore_slc_raw(u32 bank, int boot1_only, bool nand_test)
 
             // Don't need to program unprogrammed pages
             if (!is_cleared) {
-                
+
                 //nand_correct(page_base + page, nand_page_buf, nand_ecc_buf);
                 nand_write_page_raw(page_base + page, nand_page_buf, nand_ecc_buf);
             }
@@ -1618,7 +1635,7 @@ int _dump_restore_slc_raw(u32 bank, int boot1_only, bool nand_test)
             }
         }
 
-        if((page_base % (BLOCK_PAGES * 0x10)) == 0) 
+        if((page_base % (BLOCK_PAGES * 0x10)) == 0)
         {
             printf("%s-RAW: Page 0x%05lX / 0x%05lX completed\n", name, page_base, total_pages);
         }
@@ -1632,9 +1649,9 @@ int _dump_restore_slc_raw(u32 bank, int boot1_only, bool nand_test)
     }
 
     if(nand_test){
-        printf("%u pages in %u blocks failed program test\n", 
+        printf("%u pages in %u blocks failed program test\n",
                     program_test_failed, program_test_failed_blocks);
-        printf("%u pages in %u blocks failed erase test\n", 
+        printf("%u pages in %u blocks failed erase test\n",
                     erase_test_failed, erase_test_failed_blocks);
     }
     printf("%u pages failed to program\n", program_failed);
@@ -1665,11 +1682,11 @@ int _dump_restore_slc_img(u32 bank, int boot1_only)
     const char* name = NULL;
     isfs_ctx *ctx;
     switch(bank) {
-        case NAND_BANK_SLC: 
+        case NAND_BANK_SLC:
             name = "SLC";
-            ctx = isfs_get_volume(ISFSVOL_SLC); 
+            ctx = isfs_get_volume(ISFSVOL_SLC);
             break;
-        case NAND_BANK_SLCCMPT: 
+        case NAND_BANK_SLCCMPT:
             name = "SLCCMPT";
             ctx = isfs_get_volume(ISFSVOL_SLCCMPT);
             break;
@@ -1739,7 +1756,7 @@ int _dump_restore_slc_img(u32 bank, int boot1_only)
             printf("Failed to program block: 0x%05lX\n", cluster / BLOCK_CLUSTERS);
             program_failed++;
         }
-        if((cluster % (BLOCK_CLUSTERS * 0x10)) == 0) 
+        if((cluster % (BLOCK_CLUSTERS * 0x10)) == 0)
         {
             printf("%s: Page 0x%05lX / 0x%05lX completed\n", name, cluster * CLUSTER_PAGES, total_pages);
         }
@@ -2065,7 +2082,7 @@ void dump_restore_slc_raw(void)
     printf("This is not recommended, if you don't know what you are doing stop\n");
     printf("This will desync the SCFM with the MLC. You will also need to restore or rebuild the MLC\n");
     printf("This will likely not fix your problem, please seek out help first\n");
-    if (console_abort_confirmation_power_no_eject_yes()) 
+    if (console_abort_confirmation_power_no_eject_yes())
         return;
 
     res = _dump_restore_slc_raw(NAND_BANK_SLC, 0, false);
@@ -2259,7 +2276,7 @@ void dump_erase_mlc(void){
         goto erase_exit;
     }
 
-    if (console_abort_confirmation_power_no_eject_yes()) 
+    if (console_abort_confirmation_power_no_eject_yes())
         goto erase_exit;
 
     if(mlc_init())
@@ -2417,7 +2434,7 @@ void dump_otp_via_prshhax(void)
 
     if (!memcmp(otp.fw_ancast_key, key_zero, 16)) {
         u8 hwver = latte_get_hw_version() & 0xFF;
-        
+
         /*printf("Guessing key based on hwver %02x == %02x\n", hwver, BSP_HARDWARE_VERSION_CAFE);
         if (!hwver || hwver == BSP_HARDWARE_VERSION_CAFE) {
             printf("  --> prod key\n");
@@ -2479,7 +2496,7 @@ fail:
 static void _dump_delete(const char* path){
     printf("Delete %s\n", path);
 
-    if (console_abort_confirmation_power_no_eject_yes()) 
+    if (console_abort_confirmation_power_no_eject_yes())
         return;
 
     printf("Deleting...\n");
@@ -2609,7 +2626,7 @@ static void _copy_dir(const char* dir, const char* dest){
             return;
         }
         printf("Warning: '%s' directory already exists\n", dest);
-        if (console_abort_confirmation_power_no_eject_yes()) 
+        if (console_abort_confirmation_power_no_eject_yes())
             return;
     }
     DIR *dfd = opendir(dir);
@@ -2630,7 +2647,7 @@ static void _copy_dir(const char* dir, const char* dest){
         if(res){
             printf("Error copying %s\n", src_pathbuf);
         }
-    } 
+    }
 
     closedir(dfd);
 
@@ -2674,7 +2691,7 @@ static bool _is_all_zero(u8* buffer, size_t len) {
 
 void dump_partial_overwrite(void) {
 	FILE* f = NULL;
-	
+
 	gfx_clear(GFX_ALL, BLACK);
 	// If all zeroes, then AES engine had been cleared.
 	if (_is_all_zero(partial_overwrite_data, sizeof(partial_overwrite_data))) {
@@ -2703,11 +2720,11 @@ void dump_partial_overwrite(void) {
 				printf("Failed, expected=%d,readback=%d\n", ver, readback_verify);
 			}
 		}
-		
+
 		console_power_or_eject_to_return();
 		return;
 	}
-	
+
 	u32* pod32 = (u32*)partial_overwrite_data;
 	// dump to screen
 	printf(
@@ -2722,7 +2739,7 @@ void dump_partial_overwrite(void) {
 	);
 	// create text file buffer
 	char podText[1024];
-	snprintf(podText, sizeof(podText), 
+	snprintf(podText, sizeof(podText),
 		"First3dwords0dEncData: %08x%08x%08x%08x\r\n"
 		"First2dwords0dEncData: %08x%08x%08x%08x\r\n"
 		"First1dwords0dEncData: %08x%08x%08x%08x\r\n"
@@ -2732,22 +2749,22 @@ void dump_partial_overwrite(void) {
 		pod32[0x4], pod32[0x5], pod32[0x6], pod32[0x7],
 		pod32[0x0], pod32[0x1], pod32[0x2], pod32[0x3]
 	);
-		
-	
+
+
 	sdcard_ack_card();
 	if (sdcard_check_card() != SDMMC_INSERTED) {
 		printf("SD card is not initialized.\n");
 		console_power_or_eject_to_return();
 		return;
 	}
-	
+
 	f = fopen("sdmc:/partial-overwrite.txt", "wb");
 	if (f == NULL) {
 		printf("Failed to open sdmc:/partial-overwrite.txt\n");
 		console_power_or_eject_to_return();
 		return;
 	}
-	
+
 	fwrite(podText, 1, strlen(podText), f);
 	printf("Dumped to sdmc:/partial-overwrite.txt\n");
 	fclose(f);
