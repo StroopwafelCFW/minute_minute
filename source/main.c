@@ -620,7 +620,7 @@ menu menu_main = {
         {"Boot 'ios.img'", &main_quickboot_fw},
         {"Boot IOP firmware file", &main_boot_fw},
         {"Boot PowerPC ELF file", &main_boot_ppc},
-        {"Backup and Restore", &dump_menu_show},
+        {"Utilities, Backup and Restore", &dump_menu_show},
         {"Interactive debug console", &main_interactive_console},
         {"PRSH tweaks", &prsh_menu},
         {"Display crash log", &main_get_crash},
