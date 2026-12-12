@@ -76,6 +76,7 @@ const char sd_plugin_dir[] = "sdmc:/wiiu/ios_plugins";
 const char slc_plugin_dir[] = "slc:/sys/hax/ios_plugins";
 int main_loaded_from_boot1 = 0;
 bool main_loaded_from_ptb = false;
+bool main_loaded_from_prshhax = false;
 bool minute_on_slc = false;
 bool minute_on_sd = false;
 bool use_minute_img = false;
@@ -687,8 +688,6 @@ u32 _main(void *base)
     serial_send_u32(0xF00FCAFE);
 
     main_loaded_from_ptb = *(u32*)PTB_MAGIC_ADDR == PTB_MAGIC;
-    if(main_loaded_from_ptb)
-        gpio_dcdc_pwrcnt2_set(1);
 
     printf("Initializing exceptions...\n");
     exception_initialize();
@@ -747,7 +746,9 @@ u32 _main(void *base)
             prsh_init();
 
             res = prsh_get_entry("boot_info", (void**)&boot_info, &boot_info_size );
-            if(!res){
+            if(boot_info == (void*)0xd40ac6d)
+                main_loaded_from_prshhax = true;
+            else if(!res){
                 memcpy(&boot_info_copy, boot_info, sizeof(boot_info_copy));
                 boot_info_source = 3;
             }
@@ -762,10 +763,11 @@ u32 _main(void *base)
         write32(MAGIC_PLUG_ADDR, 0xBADBADBA);
     }
 
-    if(main_loaded_from_ptb){
+    if(main_loaded_from_ptb || main_loaded_from_prshhax){
+        gpio_dcdc_pwrcnt2_set(1);
         enable_display();
         smc_set_notification_led(LEDRAW_PURPLE);
-        printf("minute loaded by PAID THE BEAK\n");
+        printf("minute loaded by PAID THE BEAK or PSRHhax\n");
     }
     printf("boot_state: %X\n", boot_info_copy.boot_state);
 
