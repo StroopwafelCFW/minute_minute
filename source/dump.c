@@ -856,7 +856,7 @@ static void _dump_seeprom_modify_sata_type(int new_sata){
     seeprom_decrypted.bc_crc32 = crc32(&seeprom_decrypted.bc_size, seeprom_decrypted.bc_size - sizeof(u32));
 
     printf("\n\nSEEPROM will be set to the following SATA devices:\n");
-    printf("Primary:   %u (%s) -> %u (%s)\n", original_sata, _dump_sata_type_str(original_sata), seeprom.bc.sata_device, _dump_sata_type_str(seeprom.bc.sata_device));
+    printf("Primary:   %u (%s) -> %u (%s)\n", original_sata, _dump_sata_type_str(original_sata), seeprom_decrypted.bc.sata_device, _dump_sata_type_str(seeprom_decrypted.bc.sata_device));
 }
 
 static void _dump_set_sata_type(int new_sata){
