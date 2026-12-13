@@ -863,17 +863,30 @@ static void _dump_set_sata_type(int new_sata){
     _dump_update_seeprom(_dump_seeprom_modify_sata_type, new_sata);
 }
 
-static void _dump_seeprom_toggle_ivsbin(){
-    const u16 FLAG_REAL_IVS_MASK = 0x10;
-    u16 original_ivs_config = seeprom_decrypted.external_key_status;
+static void _dump_toggle_ivs(){
+    //_dump_update_seeprom(_dump_seeprom_toggle_ivsbin, 0);
+    static const u16 FLAG_REAL_IVS_MASK = 0x10;
+    u16 original_ivs_config;
+    seeprom_read(&original_ivs_config, offsetof(seeprom_t, external_key_status)/2, 1);
     u16 new_ivs_config = original_ivs_config ^ FLAG_REAL_IVS_MASK;
     printf("Changing IVS Config: 0x%X -> 0x%X\n", original_ivs_config, new_ivs_config);
-    printf("%s will be used\n", new_ivs_config & FLAG_REAL_IVS_MASK ? "SEEPROM IVS": "ivs.bin");
-    seeprom_decrypted.external_key_status = new_ivs_config;
-}
+    printf("%s will be used\n", new_ivs_config & FLAG_REAL_IVS_MASK ? "ivs.bin" : "SEEPROM IVS");
+    printf("Write this value to SEEPROM?\n");
+    if(console_abort_confirmation_power_no_eject_yes()){
+        return;
+    }
+    seeprom_write(&new_ivs_config, offsetof(seeprom_t, external_key_status)/2, 1);
+    udelay(10);
+    seeprom_read(&original_ivs_config, offsetof(seeprom_t, external_key_status)/2, 1);
+    if(original_ivs_config != new_ivs_config){
+        printf("ERROR: Readback did not match!\n");
+        printf("Expected: 0x%X, read back: 0x%X\n");
+    } else {
+        printf("Success\n");
+    }
 
-static void _dump_toggle_ivs(){
-    _dump_update_seeprom(_dump_seeprom_toggle_ivsbin, 0);
+    console_power_or_eject_to_return();
+    return;
 }
 
 void dump_set_sata_type(void)
