@@ -761,7 +761,7 @@ void dump_sync_seeprom_boot1_versions(void)
     console_power_or_eject_to_return();
 }
 
-static void _dump_update_seeprom(void (*modifier)(int), int value){
+static void _dump_set_sata_type(int new_sata){
     seeprom_t crypt_verify;
     seeprom_t readback_verify;
 
@@ -771,7 +771,7 @@ static void _dump_update_seeprom(void (*modifier)(int), int value){
 
     if (!crypto_decrypt_verify_seeprom_ptr(&seeprom_decrypted, &seeprom)) {
         printf("\nSEEPROM failed to verify!\n");
-        printf("boot1 version cannot be written to SEEPROM without a valid otp.bin!\n");
+        printf("SEEPROM cannot be written without a valid otp.bin on defuse!\n");
         goto ret;
     }
 
@@ -781,7 +781,13 @@ static void _dump_update_seeprom(void (*modifier)(int), int value){
     }
     printf("Done making mandatory backups.\n");
 
-    modifier(value);
+    u16 original_sata = seeprom_decrypted.bc.sata_device;
+    seeprom_decrypted.bc.sata_device = new_sata; // none TODO
+
+    seeprom_decrypted.bc_crc32 = crc32(&seeprom_decrypted.bc_size, seeprom_decrypted.bc_size - sizeof(u32));
+
+    printf("\n\nSEEPROM will be set to the following SATA devices:\n");
+    printf("Primary:   %u (%s) -> %u (%s)\n", original_sata, _dump_sata_type_str(original_sata), seeprom_decrypted.bc.sata_device, _dump_sata_type_str(seeprom_decrypted.bc.sata_device));
     printf("Write these values to SEEPROM?\n");
     if(console_abort_confirmation_power_no_eject_yes()){
         crypto_read_seeprom(); // restore original values
@@ -793,9 +799,8 @@ static void _dump_update_seeprom(void (*modifier)(int), int value){
     }
     printf("Done verifying.\n");
 
-
-    //seeprom_write(&seeprom.hw_params, (((u32)&seeprom.hw_params) - ((u32)&seeprom) / 2), 0x30/2);
-    seeprom_write(&seeprom, 0, sizeof(seeprom)/2);
+    seeprom_write(&seeprom.bc.sata_device, offsetof(seeprom_t, bc.sata_device)/2, 1);
+    seeprom_write(&seeprom.bc_crc32, offsetof(seeprom_t, bc_crc32)/2, sizeof(seeprom.bc_crc32)/2);
     udelay(10);
     seeprom_read(&readback_verify, 0, sizeof(readback_verify)/2);
 
@@ -803,6 +808,12 @@ static void _dump_update_seeprom(void (*modifier)(int), int value){
     if (memcmp(&seeprom, &readback_verify, sizeof(seeprom))) {
         printf("\nSEEPROM write failed!\n");
         printf("Readback did not match!\n");
+
+        u32 new_crc = crc32(&readback_verify.bc_size, readback_verify.bc_size - sizeof(u32));
+        if(new_crc == readback_verify.bc_crc32){
+            printf("Readback CRC matches???");
+        }
+
         printf("Rename your mandatory backup to `seeprom.bin` and flash it ASAP.\n");
 
         printf("Read back:");
@@ -849,25 +860,12 @@ ret:
     return;
 }
 
-static void _dump_seeprom_modify_sata_type(int new_sata){
-    u16 original_sata = seeprom_decrypted.bc.sata_device;
-    seeprom_decrypted.bc.sata_device = new_sata; // none TODO
-
-    seeprom_decrypted.bc_crc32 = crc32(&seeprom_decrypted.bc_size, seeprom_decrypted.bc_size - sizeof(u32));
-
-    printf("\n\nSEEPROM will be set to the following SATA devices:\n");
-    printf("Primary:   %u (%s) -> %u (%s)\n", original_sata, _dump_sata_type_str(original_sata), seeprom_decrypted.bc.sata_device, _dump_sata_type_str(seeprom_decrypted.bc.sata_device));
-}
-
-static void _dump_set_sata_type(int new_sata){
-    _dump_update_seeprom(_dump_seeprom_modify_sata_type, new_sata);
-}
-
 static void _dump_toggle_ivs(){
+    crypto_read_seeprom();
+
     //_dump_update_seeprom(_dump_seeprom_toggle_ivsbin, 0);
     static const u16 FLAG_REAL_IVS_MASK = 0x10;
-    u16 original_ivs_config;
-    seeprom_read(&original_ivs_config, offsetof(seeprom_t, external_key_status)/2, 1);
+    u16 original_ivs_config = seeprom.external_key_status;
     u16 new_ivs_config = original_ivs_config ^ FLAG_REAL_IVS_MASK;
     printf("Changing IVS Config: 0x%X -> 0x%X\n", original_ivs_config, new_ivs_config);
     printf("%s will be used\n", new_ivs_config & FLAG_REAL_IVS_MASK ? "ivs.bin" : "SEEPROM IVS");
@@ -875,6 +873,12 @@ static void _dump_toggle_ivs(){
     if(console_abort_confirmation_power_no_eject_yes()){
         return;
     }
+
+    if (!mandatory_seeprom_otp_backups()) {
+        printf("The mandatory SEEPROM/OTP backups are mandatory.\n");
+        goto ret;
+    }
+
     seeprom_write(&new_ivs_config, offsetof(seeprom_t, external_key_status)/2, 1);
     udelay(10);
     seeprom_read(&original_ivs_config, offsetof(seeprom_t, external_key_status)/2, 1);
@@ -884,7 +888,7 @@ static void _dump_toggle_ivs(){
     } else {
         printf("Success\n");
     }
-
+ret:
     console_power_or_eject_to_return();
     return;
 }
