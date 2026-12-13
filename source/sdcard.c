@@ -43,6 +43,49 @@ static struct sdhc_host sdcard_host;
 static sdmmc_device_context_t card; // Changed type here
 static int sdcard_multiple_fallback = 0; // Moved from sdcard_ctx
 
+// Transfers in progress. A card (re)attach is deferred until they finish.
+static volatile int sdcard_busy = 0;
+static volatile int sdcard_async_busy = 0;
+
+static int sdcard_is_busy(void)
+{
+    return sdcard_busy || sdcard_async_busy;
+}
+
+static void sdcard_begin(void)
+{
+    sdcard_busy++;
+}
+
+static void sdcard_end(void)
+{
+    sdcard_busy--;
+#ifdef CAN_HAZ_IRQ
+    if (!sdcard_busy && !sdcard_async_busy)
+        irq_deferred_poll();
+#endif
+}
+
+// Card detect bounces while the card is inserted or removed. Wait until it
+// has been stable for 100ms (at most 1s) and return the final state.
+static int sdcard_wait_card_stable(void)
+{
+    int present = sdhc_card_detect(card.handle);
+    int stable_ms = 0;
+
+    for (int ms = 0; ms < 1000 && stable_ms < 100; ms++) {
+        udelay(1000);
+        int now = sdhc_card_detect(card.handle);
+        if (now == present) {
+            stable_ms++;
+        } else {
+            present = now;
+            stable_ms = 0;
+        }
+    }
+    return present;
+}
+
 void sdcard_attach(sdmmc_chipset_handle_t handle)
 {
 #ifndef MINUTE_BOOT1
@@ -55,18 +98,28 @@ void sdcard_attach(sdmmc_chipset_handle_t handle)
 
     DPRINTF(0, ("sdcard: attached new SD/MMC card\n"));
 
-    if (sdhc_card_detect(card.handle)) {
+    int present = sdcard_wait_card_stable();
+#ifdef CAN_HAZ_IRQ
+    // the bouncing queued more attaches, this one already covers them
+    irq_defer_cancel(IRQ_WORK_SDCARD);
+#endif
+
+    if (present) {
         DPRINTF(1, ("card is inserted. starting init sequence.\n"));
         // retries needed for card swap
         for (int i = 0; i < 16; i++)
         {
             sdcard_needs_discover();
-            if (card.inserted) break;
+            if (card.inserted || !sdhc_card_detect(card.handle)) break;
+            // give the card some time before powering it up again
+            udelay(10000);
         }
 
 #ifndef MINUTE_BOOT1
-        int res = ELM_Mount();
-        printf("Mounting SD card returned %d\n", res);
+        if (card.inserted) {
+            int res = ELM_Mount();
+            printf("Mounting SD card returned %d\n", res);
+        }
 #endif
     }
 }
@@ -420,6 +473,8 @@ out_clock:
 out_power:
     sdhc_bus_power(card.handle, 0);
 out:
+    // lets sdcard_attach retry
+    card.inserted = card.selected = 0;
     return;
 }
 
@@ -468,7 +523,7 @@ int sdcard_ack_card(void)
     return -1;
 }
 
-int sdcard_start_read(u32 blk_start, u32 blk_count, void *data, struct sdmmc_command* cmdbuf)
+static int _sdcard_start_read(u32 blk_start, u32 blk_count, void *data, struct sdmmc_command* cmdbuf)
 {
 //  printf("%s(%u, %u, %p)\n", __FUNCTION__, blk_start, blk_count, data);
     if (card.inserted == 0) {
@@ -519,7 +574,7 @@ int sdcard_start_read(u32 blk_start, u32 blk_count, void *data, struct sdmmc_com
     return 0;
 }
 
-int sdcard_end_read(struct sdmmc_command* cmdbuf)
+static int _sdcard_end_read(struct sdmmc_command* cmdbuf)
 {
 //  printf("%s(%u, %u, %p)\n", __FUNCTION__, blk_start, blk_count, data);
     if (card.inserted == 0) {
@@ -556,7 +611,7 @@ int sdcard_end_read(struct sdmmc_command* cmdbuf)
     return 0;
 }
 
-int sdcard_read(u32 blk_start, u32 blk_count, void *data)
+static int _sdcard_read(u32 blk_start, u32 blk_count, void *data)
 {
     struct sdmmc_command cmd;
 
@@ -566,7 +621,7 @@ retry_single:
         int ret = 0;
         for (int i = 0; i < blk_count; i++)
         {
-            ret = sdcard_read(blk_start + i, 1, data);
+            ret = _sdcard_read(blk_start + i, 1, data);
             if (ret) return ret;
             data = (void*)((intptr_t)data + SDMMC_DEFAULT_BLOCKLEN);
         }
@@ -648,8 +703,35 @@ retry_single:
     return 0;
 }
 
+int sdcard_read(u32 blk_start, u32 blk_count, void *data)
+{
+    sdcard_begin();
+    int ret = _sdcard_read(blk_start, blk_count, data);
+    sdcard_end();
+    return ret;
+}
+
+int sdcard_start_read(u32 blk_start, u32 blk_count, void *data, struct sdmmc_command* cmdbuf)
+{
+    sdcard_begin();
+    int ret = _sdcard_start_read(blk_start, blk_count, data, cmdbuf);
+    if (!ret)
+        sdcard_async_busy = 1;
+    sdcard_end();
+    return ret;
+}
+
+int sdcard_end_read(struct sdmmc_command* cmdbuf)
+{
+    sdcard_begin();
+    int ret = _sdcard_end_read(cmdbuf);
+    sdcard_async_busy = 0;
+    sdcard_end();
+    return ret;
+}
+
 #ifndef LOADER
-int sdcard_start_write(u32 blk_start, u32 blk_count, void *data, struct sdmmc_command* cmdbuf)
+static int _sdcard_start_write(u32 blk_start, u32 blk_count, void *data, struct sdmmc_command* cmdbuf)
 {
     if (card.inserted == 0) {
         printf("sdcard: WRITE: no card inserted.\n");
@@ -699,7 +781,7 @@ int sdcard_start_write(u32 blk_start, u32 blk_count, void *data, struct sdmmc_co
     return 0;
 }
 
-int sdcard_end_write(struct sdmmc_command* cmdbuf)
+static int _sdcard_end_write(struct sdmmc_command* cmdbuf)
 {
     if (card.inserted == 0) {
         printf("sdcard: WRITE: no card inserted.\n");
@@ -735,7 +817,7 @@ int sdcard_end_write(struct sdmmc_command* cmdbuf)
     return 0;
 }
 
-int sdcard_write(u32 blk_start, u32 blk_count, void *data)
+static int _sdcard_write(u32 blk_start, u32 blk_count, void *data)
 {
     struct sdmmc_command cmd;
 
@@ -749,7 +831,7 @@ retry_single:
         int ret = 0;
         for (int i = 0; i < blk_count; i++)
         {
-            ret = sdcard_write(blk_start + i, 1, data);
+            ret = _sdcard_write(blk_start + i, 1, data);
             if (ret) return ret;
             data = (void*)((intptr_t)data + SDMMC_DEFAULT_BLOCKLEN);
         }
@@ -824,6 +906,33 @@ retry_single:
     return 0;
 }
 
+int sdcard_write(u32 blk_start, u32 blk_count, void *data)
+{
+    sdcard_begin();
+    int ret = _sdcard_write(blk_start, blk_count, data);
+    sdcard_end();
+    return ret;
+}
+
+int sdcard_start_write(u32 blk_start, u32 blk_count, void *data, struct sdmmc_command* cmdbuf)
+{
+    sdcard_begin();
+    int ret = _sdcard_start_write(blk_start, blk_count, data, cmdbuf);
+    if (!ret)
+        sdcard_async_busy = 1;
+    sdcard_end();
+    return ret;
+}
+
+int sdcard_end_write(struct sdmmc_command* cmdbuf)
+{
+    sdcard_begin();
+    int ret = _sdcard_end_write(cmdbuf);
+    sdcard_async_busy = 0;
+    sdcard_end();
+    return ret;
+}
+
 int sdcard_wait_data(void)
 {
     struct sdmmc_command cmd;
@@ -853,30 +962,60 @@ const sdmmc_device_context_t* sdcard_get_card_info(void) { // Renamed return typ
     return &card; // Return direct pointer to the static card context
 }
 
+#ifdef CAN_HAZ_IRQ
+static void sdcard_attach_work(void)
+{
+    sdcard_attach(&sdcard_host);
+}
+
+// Called by sdhc_intr when polling sees a card insertion/removal. The
+// attach does a full card init and mount, so it never runs in place.
+static void sdcard_attach_deferred(sdmmc_chipset_handle_t handle)
+{
+    (void)handle;
+    irq_defer(IRQ_WORK_SDCARD);
+}
+#endif
+
 void sdcard_irq(void)
 {
-    sdhc_intr(&sdcard_host);
+#ifdef CAN_HAZ_IRQ
+    if (sdhc_card_detect_intr(&sdcard_host))
+        irq_defer(IRQ_WORK_SDCARD);
+#endif
 }
 
 void sdcard_init(void)
 {
     struct sdhc_host_params params = {
+#ifdef CAN_HAZ_IRQ
+        .attach = &sdcard_attach_deferred,
+        .card_detect_irq = 1,
+#else
         .attach = &sdcard_attach,
+#endif
         .abort = &sdcard_abort,
         .rb = RB_SD0,
         .wb = WB_SD0,
     };
 
 #ifdef CAN_HAZ_IRQ
-    irq_enable(IRQ_SD0);
+    irq_defer_register(IRQ_WORK_SDCARD, sdcard_attach_work, sdcard_is_busy);
 #endif
     sdhc_host_found(&sdcard_host, &params, 0, SD0_REG_BASE, 1);
+#ifdef CAN_HAZ_IRQ
+    // sdhc_host_found only queued the attach, run it now
+    irq_defer_cancel(IRQ_WORK_SDCARD);
+    sdcard_attach(&sdcard_host);
+    irq_enable(IRQ_SD0);
+#endif
 }
 
 void sdcard_exit(void)
 {
 #ifdef CAN_HAZ_IRQ
     irq_disable(IRQ_SD0);
+    irq_defer_cancel(IRQ_WORK_SDCARD);
 #endif
     sdhc_shutdown(&sdcard_host);
 }
