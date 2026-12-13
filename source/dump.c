@@ -113,7 +113,7 @@ menu menu_dump = {
             {"Print SLC superblocks", &dump_print_slc_superblocks},
             {"Print MLC Info", &dump_print_mlc_info_menu},
     },
-    31, // number of options
+    32, // number of options
     0,
     0
 };
