@@ -676,7 +676,7 @@ u32 ancast_plugins_search(const char* plugins_fpath)
     // Open the directory
     dir = opendir(plugins_fpath);
     if (dir == NULL) {
-        perror("Failed to open directory");
+        printf("Failed to open directory `%s` (errno=%d)\n", plugins_fpath, errno);
         return 1;
     }
 
@@ -807,7 +807,7 @@ int ancast_plugin_load(uintptr_t *base_ptr, const char* fn_plugin, const char* p
         // Silently skip if wafel_core.ipx is missing
         if(strcmp(fn_plugin, wafel_core_fn) == 0 && access(tmp, F_OK) != 0)
             return 1;
-        printf("ancast: failed to open plugin `%s`!\n", tmp);
+        printf("ancast: failed to open plugin `%s`! (errno=%d)\n", tmp, errno);
         return -1;
     }
     else {
