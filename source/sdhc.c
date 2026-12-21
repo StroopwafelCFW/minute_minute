@@ -847,11 +847,9 @@ sdhc_wait_intr_debug(const char *funcname, int line, struct sdhc_host *hp, int m
             udelay(1);
         }
     }
+    status |= SDHC_ERROR_TIMEOUT;
+    
 breakout:
-
-    if (timo == 0) {
-        status |= SDHC_ERROR_TIMEOUT;
-    }
     hp->intr_status &= ~status;
 
     DPRINTF(2,("sdhc: funcname=%s, line=%d, timo=%d status=%#x intr status=%#x error %#x\n",
