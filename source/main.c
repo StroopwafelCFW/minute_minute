@@ -374,20 +374,21 @@ u32 _main(void *base)
         }
     }
 
-
+#ifndef ISFSHAX_STAGE2
     u32 mem_mode = 0;
 
     // DDR_SREFRESH power flag is set
     if (pflags_val & PFLAG_DDR_SREFRESH)
         mem_mode = DRAM_MODE_SREFRESH;
+#endif
 
-    // Standby Mode boot doesn't need fans
     if (pflags_val & PON_SMC_TIMER)
     {
         // Pulse the CCIndicator
         smc_set_cc_indicator(LED_PULSE);
-
+#ifndef ISFSHAX_STAGE2
         mem_mode |= DRAM_MODE_CCBOOT;
+#endif
 
         // Set FanSpeed state
         gpio_fanspeed_set(FANSPEED_SLOW);

@@ -118,6 +118,7 @@ int crypto_check_de_Fused()
     return crypto_otp_is_de_Fused;
 }
 
+#ifndef MINUTE_BOOT1
 static void aes_partial_overwrite(u8* src, u8* dst) {
 	aes_empty_iv();
 	
@@ -129,6 +130,7 @@ static void aes_partial_overwrite(u8* src, u8* dst) {
 		write32(AES_KEY, 0);
 	}
 }
+#endif
 
 void crypto_initialize(void)
 {
