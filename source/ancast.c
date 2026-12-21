@@ -10,6 +10,7 @@
 
 #include "ancast.h"
 
+#include "console.h"
 #include "types.h"
 #include "gfx.h"
 #include "utils.h"
@@ -790,35 +791,41 @@ u32 ancast_plugin_check_size(const char* fn_plugin, const char* plugins_fpath)
     return (u32)ALIGN_FORWARD(max_addr, 0x1000);
 }
 
-u32 ancast_plugin_load(uintptr_t base, const char* fn_plugin, const char* plugins_fpath)
+int ancast_plugin_load(uintptr_t *base_ptr, const char* fn_plugin, const char* plugins_fpath)
 {
     char tmp[256];
-    u8* plugin_base = (u8*)base; // TODO dynamic
+    if(!base_ptr)
+        return -255;
+    u8* plugin_base = (u8*)*base_ptr;
+    if(!plugin_base)
+        return -254;
     snprintf(tmp, sizeof(tmp)-1, "%s/%s", plugins_fpath, fn_plugin);
 
     FILE* f_plugin = fopen(tmp, "rb");
     if(!f_plugin)
     {
         // Silently skip if wafel_core.ipx is missing
-        if(strcmp(fn_plugin, wafel_core_fn) || access(tmp, F_OK) == 0)
-            printf("ancast: failed to open plugin `%s`!\n", tmp);
-        return base;
+        if(strcmp(fn_plugin, wafel_core_fn) == 0 && access(tmp, F_OK) != 0)
+            return 1;
+        printf("ancast: failed to open plugin `%s`!\n", tmp);
+        return -1;
     }
     else {
-        printf("ancast: loading plugin `%s` to %08x\n", tmp, base);
+        printf("ancast: loading plugin `%s` to %p\n", tmp, plugin_base);
     }
     fread(plugin_base, CARVEOUT_SZ, 1, f_plugin);
     fclose(f_plugin);
-    if(read32(base) != IPX_ELF_MAGIC) {
-        printf("ancast: plugin `%s` has invalid magic %08x, skipping...\n", tmp, read32(base));
-        return (u32)base;
+    if(read32(*base_ptr) != IPX_ELF_MAGIC) {
+        printf("ancast: plugin `%s` has invalid magic %08x, skipping...\n", tmp, read32(*base_ptr));
+        return -2;
     }
 
     // Update last plugin's plugin_next
-    ancast_plugin_set_next(ancast_plugin_last, base);
+    ancast_plugin_set_next(ancast_plugin_last, *base_ptr);
 
-    ancast_plugin_last = base;
-    return (u32)base + ancast_plugin_size(base);
+    ancast_plugin_last = *base_ptr;
+    *base_ptr += ancast_plugin_size(*base_ptr);
+    return 0;
 }
 
 // Copy DATA segment into carveout from memory
@@ -920,11 +927,17 @@ int ancast_plugins_load(const char* plugins_fpath, bool rednand)
     ancast_plugin_next = ancast_plugins_base;
     ancast_plugin_last = 0;
 
-    ancast_plugin_next = ancast_plugin_load(ancast_plugin_next, wafel_core_fn, plugins_fpath);
+    bool error = ancast_plugin_load(&ancast_plugin_next, wafel_core_fn, plugins_fpath) < 0;
     for (int i = 0; i < ancast_plugins_count; i++)
     {
-        ancast_plugin_next = ancast_plugin_load(ancast_plugin_next, ancast_plugins_list[i], plugins_fpath);
+        error |= ancast_plugin_load(&ancast_plugin_next, ancast_plugins_list[i], plugins_fpath) < 0;
     }
+    if(error){
+        printf("ERROR: Failed to load some plugins from %s\n", plugins_fpath);
+        if(console_abort_confirmation_power_abort_eject_continue())
+            return -4;
+    }
+    
     if(ancast_plugins_base == ancast_plugin_next){
         printf("ERROR: No plugins found in %s (check you select the right option)\n", plugins_fpath);
         printf("At least the core plugin is required\n");

@@ -233,6 +233,11 @@ int console_abort_confirmation_power_exit_eject_continue()
     return console_abort_confirmation("Exit", "Continue");
 }
 
+int console_abort_confirmation_power_abort_eject_continue()
+{
+    return console_abort_confirmation("Abort", "Continue");
+}
+
 int console_abort_confirmation_power_skip_eject_dump()
 {
     return console_abort_confirmation("Skip", "Dump");
