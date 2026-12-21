@@ -625,7 +625,7 @@ menu menu_main = {
         {"PRSH tweaks", &prsh_menu},
         {"Display crash log", &main_get_crash},
         {"Clear crash log", &main_reset_crash},
-        {"Restart minute.img", &main_reload},
+        {"Reload minute", &main_reload},
         {"Hardware reset", &main_reset},
         {"Power off", &main_shutdown},
         {"Credits", &main_credits},
@@ -1207,7 +1207,7 @@ void main_reload(void)
 {
     gfx_clear(GFX_ALL, BLACK);
 
-    boot.vector = ancast_iop_load("minute.img");
+    boot.vector = ancast_iop_load("fw.img");
     boot.needs_otp = 0;
     boot.is_patched = 0;
 
@@ -1215,7 +1215,7 @@ void main_reload(void)
         boot.mode = 0;
         menu_reset();
     } else {
-        error_wait("Failed to load minute.img!\n");
+        error_wait("Failed to load fw.img!\n");
     }
 }
 
