@@ -132,14 +132,16 @@ static void aes_partial_overwrite(u8* src, u8* dst) {
 
 void crypto_initialize(void)
 {
+    #ifndef MINUTE_BOOT1
 	// Perform partial overwrite attack before using the AES engine.
-	static u8 block_in[0x10] ALIGNED(16);
-	memset(block_in, 0, sizeof(block_in));
-	aes_partial_overwrite(block_in, partial_overwrite_data);
-	// If first two blocks are identical, key got wiped in the engine so throw it away.
-	if (memcmp(&partial_overwrite_data[0], &partial_overwrite_data[0x10], 0x10) == 0) {
-		memset(partial_overwrite_data, 0, sizeof(partial_overwrite_data));
+   	static u8 block_in[0x10] ALIGNED(16);
+   	memset(block_in, 0, sizeof(block_in));
+   	aes_partial_overwrite(block_in, partial_overwrite_data);
+   	// If first two blocks are identical, key got wiped in the engine so throw it away.
+   	if (memcmp(&partial_overwrite_data[0], &partial_overwrite_data[0x10], 0x10) == 0) {
+  		memset(partial_overwrite_data, 0, sizeof(partial_overwrite_data));
 	}
+	#endif // MINUTE_BOOT1
 	
     crypto_read_otp();
     crypto_read_seeprom();
