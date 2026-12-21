@@ -1231,11 +1231,7 @@ void main_reload(void)
         boot.mode = 0;
         menu_reset();
     } else {
-<<<<<<< HEAD
-        error_wait("Failed to load fw.img!\n");
-=======
         error_wait("Failed to load sdmc:/fw.img!\n");
->>>>>>> irq-stuff
     }
 }
 
