@@ -949,10 +949,6 @@ sdhc_intr(struct sdhc_host *hp)
         hp->intr_status |= SDHC_DMA_INTERRUPT;
     }
 
-    // HACK: controller isn't setting this??
-    if (!HREAD2(hp, SDHC_BLOCK_COUNT)) {
-        hp->intr_status |= SDHC_TRANSFER_COMPLETE;
-    }
 
     /* Service SD card interrupts. */
     if  (ISSET(status, SDHC_CARD_INTERRUPT)) {
