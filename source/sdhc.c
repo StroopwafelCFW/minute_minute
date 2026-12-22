@@ -219,13 +219,13 @@ sdhc_host_found(struct sdhc_host *hp, struct sdhc_host_params *pa, bus_space_tag
         SET(hp->ocr, MMC_OCR_3_2V_3_3V | MMC_OCR_3_3V_3_4V);
 
     /*
-     * set attach function to do nothing, as it might be called by a pending 
+     * set attach function to do nothing, as it might be called by a pending
      * CARD_INSERTED interrupt during reset.
      * It will be called later explicitly to make sure it is called exactly once
      */
     hp->pa.attach = do_nothing;
     sdhc_host_reset(hp);
-    hp->pa.attach = pa->attach; 
+    hp->pa.attach = pa->attach;
 
     /*
      * Attach the generic SD/MMC bus driver.  (The bus driver must
@@ -452,7 +452,7 @@ sdhc_bus_clock(struct sdhc_host *hp, int freq, int timing)
 
     /* Enable SD clock. */
     HSET2(hp, SDHC_CLOCK_CTL, SDHC_SDCLK_ENABLE);
-    
+
     return 0;
 }
 
@@ -689,7 +689,7 @@ sdhc_start_command(struct sdhc_host *hp, struct sdmmc_command *cmd)
     if ((error = sdhc_wait_state(hp, SDHC_CMD_INHIBIT_MASK, 0)) != 0)
         return error;
 
-    if ((mode & SDHC_DMA_ENABLE) && cmd->c_datalen > 0) 
+    if ((mode & SDHC_DMA_ENABLE) && cmd->c_datalen > 0)
     {
         cmd->c_resid = blkcount;
         cmd->c_buf = cmd->c_data;
@@ -759,7 +759,7 @@ sdhc_transfer_data(struct sdhc_host *hp, struct sdmmc_command *cmd)
             u32* out_ptr = cmd->c_data;
             for (u32 i = 0; i < cmd->c_datalen / sizeof(u32); i++)
             {
-                sdhc_wait_state(hp, SDHC_BUFFER_READ_ENABLE, SDHC_BUFFER_READ_ENABLE); 
+                sdhc_wait_state(hp, SDHC_BUFFER_READ_ENABLE, SDHC_BUFFER_READ_ENABLE);
 
                 u32 val_raw = HREAD4(hp, SDHC_DATA);
                 *out_ptr = (val_raw >> 24) | ((val_raw >> 8) & 0xFF00) | ((val_raw << 8) & 0xFF0000) | (val_raw << 24);
@@ -770,7 +770,7 @@ sdhc_transfer_data(struct sdhc_host *hp, struct sdmmc_command *cmd)
             u32* in_ptr = cmd->c_data;
             for (u32 i = 0; i < cmd->c_datalen / sizeof(u32); i++)
             {
-                sdhc_wait_state(hp, SDHC_BUFFER_WRITE_ENABLE, SDHC_BUFFER_WRITE_ENABLE); 
+                sdhc_wait_state(hp, SDHC_BUFFER_WRITE_ENABLE, SDHC_BUFFER_WRITE_ENABLE);
 
                 u32 val_raw = *in_ptr;
                 HWRITE4(hp, SDHC_DATA, (val_raw >> 24) | ((val_raw >> 8) & 0xFF00) | ((val_raw << 8) & 0xFF0000) | (val_raw << 24));
@@ -786,8 +786,8 @@ sdhc_transfer_data(struct sdhc_host *hp, struct sdmmc_command *cmd)
         printf("sdhc: CMD52/53 error response flags %#x\n",
             MMC_R1(cmd->c_resp) & 0xff00);
 #endif
-    //if (ISSET(cmd->c_flags, SCF_CMD_READ))
-    //        ahb_flush_from(hp->pa.wb);
+    if (ISSET(cmd->c_flags, SCF_CMD_READ))
+           ahb_flush_from(hp->pa.wb);
 
     if (error != 0)
         cmd->c_error = error;
@@ -848,7 +848,7 @@ sdhc_wait_intr_debug(const char *funcname, int line, struct sdhc_host *hp, int m
         }
     }
     status |= SDHC_ERROR_TIMEOUT;
-    
+
 breakout:
     hp->intr_status &= ~status;
 
