@@ -66,6 +66,7 @@ static void _dump_delete_scfm(void);
 static void _dump_delete_scfm_slccmpt(void);
 static void _dump_delete_scfm_rednand(void);
 static void _dump_toggle_ivs(void);
+static void dump_format_redslc(void);
 
 // Forward declaration for the menu callback
 void dump_print_mlc_info_menu(void);
@@ -94,6 +95,7 @@ menu menu_dump = {
             {"Dump sys crash logs", &dump_logs_slc},
             {"Dump sys crash logs from redslc", &dump_logs_redslc},
             {"Format redNAND", &dump_format_rednand},
+            {"Format redSLC filesystem", &dump_format_redslc},
             {"Restore SLC.RAW", &dump_restore_slc_raw},
             {"Restore SLCCMPT.RAW", &dump_restore_slccmpt_raw},
             {"Restore BOOT1_SLC.RAW", &dump_restore_boot1_raw},
@@ -113,7 +115,7 @@ menu menu_dump = {
             {"Print SLC superblocks", &dump_print_slc_superblocks},
             {"Print MLC Info", &dump_print_mlc_info_menu},
     },
-    32, // number of options
+    33, // number of options
     0,
     0
 };
@@ -2310,6 +2312,35 @@ void dump_erase_mlc(void){
 erase_exit:
     console_power_to_exit();
 
+}
+
+static void dump_format_redslc(void)
+{
+    gfx_clear(GFX_ALL, BLACK);
+    printf("Format redSLC filesystem\n");
+
+    if(init_rednand() < 0 || !rednand.slc.lba_length){
+        printf("redslc not configured\n");
+        goto format_exit;
+    }
+
+    printf("ALL FILES ON redSLC WILL BE DELETED!\n");
+    printf("redNAND will not boot until the files are restored.\n");
+    if(!rednand.disable_scfm)
+        printf("This includes scfm.img, so redMLC may become inconsistent.\n");
+    smc_get_events(); // Eat all existing events
+    if(console_abort_confirmation_power_no_eject_yes())
+        goto format_exit;
+
+    printf("Formatting...\n");
+    if(isfs_format_redslc())
+        printf("Format failed, redslc may be in a mixed state!\n");
+    else
+        printf("Format complete!\n");
+
+format_exit:
+    clear_rednand();
+    console_power_to_exit();
 }
 
 void dump_restore_rednand(void)

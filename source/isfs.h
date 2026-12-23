@@ -141,6 +141,7 @@ int isfs_write_volume(const isfs_ctx* ctx, u32 start_cluster, u32 cluster_count,
 int isfs_write_super(isfs_ctx *ctx, void *super, int index);
 int isfs_commit_super(isfs_ctx* ctx);
 int isfs_super_mark_slot(isfs_ctx *ctx, u32 index, u16 marker);
+int isfs_format_redslc(void);
 #endif
 
 u16* _isfs_get_fat(isfs_ctx* ctx);

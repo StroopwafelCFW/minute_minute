@@ -730,6 +730,58 @@ int isfs_commit_super(isfs_ctx* ctx)
 
     return -1;
 }
+
+// clusters used by boot1 at the start of the SLC
+#define ISFS_BOOT_CLUSTERS 0x40
+
+// Writes an empty filesystem to all superblock slots of redslc.
+// init_rednand() must have succeeded before.
+int isfs_format_redslc(void)
+{
+    isfs_ctx* ctx = &isfs[ISFSVOL_REDSLC];
+
+    // sector writes are not bounds checked, so check the partition size here
+    if(rednand.slc.lba_length < (NAND_MAX_PAGE / SDMMC_DEFAULT_BLOCKLEN) * PAGE_SIZE) {
+        printf("ISFS: redslc partition is missing or too small\n");
+        return -1;
+    }
+
+    isfshax_super* super = memalign(NAND_DATA_ALIGN, ISFSSUPER_SIZE);
+    if(!super)
+        return -2;
+    memset(super, 0, ISFSSUPER_SIZE);
+
+    memcpy(super->magic, "SFS!", 4);
+    super->generation = 1;
+
+    for(u32 i = 0; i < CLUSTER_COUNT; i++)
+        super->fat[i] = FAT_CLUSTER_EMPTY;
+    for(u32 i = 0; i < ISFS_BOOT_CLUSTERS; i++)
+        super->fat[i] = FAT_CLUSTER_RESERVED;
+    for(u32 i = CLUSTER_COUNT - ctx->super_count * ISFSSUPER_CLUSTERS; i < CLUSTER_COUNT; i++)
+        super->fat[i] = FAT_CLUSTER_RESERVED;
+
+    isfs_fst* root = &super->fst[0];
+    root->name[0] = '/';
+    root->mode = 0x16; // directory, owner none, group and other read
+    root->sub = 0xFFFF;
+    root->sib = 0xFFFF;
+
+    // drop the old superblock from memory
+    isfs_unmount(ISFSVOL_REDSLC);
+
+    int res = 0;
+    for(u32 slot = 0; slot < ctx->super_count; slot++) {
+        if(isfs_write_super(ctx, super, slot)) {
+            printf("ISFS: failed to write superblock %lu\n", slot);
+            res = -3;
+            break;
+        }
+    }
+
+    free(super);
+    return res;
+}
 #endif //NAND_WRITE_ENABLED
 
 isfs_fst* isfs_stat(const char* path)
@@ -968,6 +1020,7 @@ int isfs_init(unsigned int volume)
     int res = isfs_load_super(ctx);
     if(res){
         free(ctx->super);
+        ctx->super = NULL;
         printf("Failed to mount %s! Wrong OTP?\n", ctx->name);
         return -1;
     }

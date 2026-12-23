@@ -308,6 +308,7 @@ static int apply_ini_config(void){
 static int rednand_load_seeprom(void) {
     if(redseeprom)
         free(redseeprom);
+    redseeprom = NULL;
     printf("INFO: Trying to load %s... ", redseeprom_path);
     FILE* file = fopen(redseeprom_path, "rb");
     if (!file){
@@ -335,6 +336,7 @@ static int rednand_load_seeprom(void) {
 static int rednand_load_opt(void){
     if(redotp)
         free(redotp);
+    redotp = NULL;
     printf("INFO: Trying to load %s... ", redotp_path);
     FILE* otp_file = fopen(redotp_path, "rb");
     if (!otp_file){
@@ -366,6 +368,7 @@ void clear_rednand(void){
     memset(&rednand, 0, sizeof(rednand));
     if(redotp)
         free(redotp);
+    redotp = NULL;
 }
 
 int init_rednand(void){
