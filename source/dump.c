@@ -2376,7 +2376,7 @@ static void dump_format_slc(void)
         printf("WARNING: SLC can't be mounted, bad blocks only known from\nthe NAND, not from the old filesystem\n");
 
     printf("ALL FILES ON SLC WILL BE DELETED!\n");
-    printf("The console will not boot IOSU until the files are restored.\n");
+    printf("The console will not boot until the files are restored.\n");
     printf("This includes scfm.img, so MLC may become inconsistent.\n");
     smc_get_events(); // Eat all existing events
     if(console_abort_confirmation_power_no_eject_yes())

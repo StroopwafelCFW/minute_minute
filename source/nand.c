@@ -188,7 +188,7 @@ void nand_get_status(u8 *status_buf) {
     while(read32(NAND_CTRL) & NAND_CMD_EXEC);
 
     ahb_flush_from(WB_FLA);
-    dc_invalidaterange(nand_status_buf, STATUS_BUF_SIZE);    
+    dc_invalidaterange(status_buf, STATUS_BUF_SIZE);    
 }
 
 #if defined(NAND_SUPPORT_ERASE) || defined(NAND_SUPPORT_WRITE)

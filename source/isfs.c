@@ -905,9 +905,15 @@ int isfs_format_slc(const u32* boot_blocks, int boot_block_count)
             u32 cluster = CLUSTER_COUNT - (ctx->super_count - slot) * ISFSSUPER_CLUSTERS;
             u32 block = cluster / BLOCK_CLUSTERS;
             // skip slots which are bad, ISFShax or contain a boot1 copy
-            for(u32 j = 0; j < ISFSSUPER_CLUSTERS / BLOCK_CLUSTERS; j++)
-                if(bad[block + j] || keep[block + j])
-                    continue;
+            bool skip = false;
+            for(u32 j = 0; j < ISFSSUPER_CLUSTERS / BLOCK_CLUSTERS; j++){
+                if(bad[block + j] || keep[block + j]){
+                    skip = true;
+                    break;
+                }
+            }
+            if(skip)
+                continue;
 
             if(isfs_write_super(ctx, super, slot) < 0){
                 printf("ISFS: failed to write superblock %lu, marking it bad\n", slot);
