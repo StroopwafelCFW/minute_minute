@@ -675,7 +675,8 @@ int isfs_load_super(isfs_ctx* ctx){
             max_generation = ISFSHAX_GENERATION_FIRST;
             ctx->isfshax = true;
             isfshax_super *hax_super = (isfshax_super*)ctx->super;
-            memcpy(ctx->isfshax_slots, hax_super->isfshax.slots, ISFSHAX_REDUNDANCY);
+            for(int i = 0; i<ISFSHAX_REDUNDANCY; i++)
+                ctx->isfshax_slots[i] = hax_super->isfshax.slots[i].slot;
             printf("ISFShax detected\n");
         }
     }
