@@ -341,6 +341,7 @@ int nand_erase_block(u32 pageno) {
     nand_send_command(NAND_ERASE_PRE, 0x1c, 0, 0);
     __nand_wait();
     nand_send_command(NAND_ERASE_POST, 0, NAND_FLAGS_IRQ | NAND_FLAGS_WAIT, 0);
+    nand_wait();
     if(nand_check_error()){
         NAND_debug("nand_erase_block(%d) failed\n", pageno);
         return -1;
