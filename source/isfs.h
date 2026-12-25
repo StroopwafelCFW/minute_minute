@@ -39,6 +39,10 @@
 
 #define ISFSAES_BLOCK_SIZE 0x10
 
+#define ISFS_BOOT1_BLOCKS          2  // one block per boot1 copy at the start of the SLC
+#define ISFS_BOOT1_CLUSTERS        (ISFS_BOOT1_BLOCKS * BLOCK_CLUSTERS)
+#define ISFS_RESERVED_POOL_BLOCKS  96 // IOSU's spare blocks below the superblocks
+
 #define FAT_CLUSTER_LAST        0xFFFB // last cluster within a chain
 #define FAT_CLUSTER_RESERVED    0xFFFC // reserved cluster
 #define FAT_CLUSTER_BAD         0xFFFD // bad block (marked at factory)
@@ -142,6 +146,7 @@ int isfs_write_super(isfs_ctx *ctx, void *super, int index);
 int isfs_commit_super(isfs_ctx* ctx);
 int isfs_super_mark_slot(isfs_ctx *ctx, u32 index, u16 marker);
 int isfs_format_redslc(void);
+int isfs_format_slc(const u32* boot_blocks, int boot_block_count);
 #endif
 
 u16* _isfs_get_fat(isfs_ctx* ctx);

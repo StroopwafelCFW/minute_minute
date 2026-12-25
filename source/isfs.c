@@ -732,8 +732,50 @@ int isfs_commit_super(isfs_ctx* ctx)
     return -1;
 }
 
-// clusters used by boot1 at the start of the SLC
-#define ISFS_BOOT_CLUSTERS 0x40
+static void _isfs_mark_block(isfshax_super* super, u32 block, u16 marker)
+{
+    for(u32 i = 0; i < BLOCK_CLUSTERS; i++)
+        super->fat[block * BLOCK_CLUSTERS + i] = marker;
+}
+
+// Empty filesystem: only the root directory, boot1, superblock area,
+// reserved block pool and bad blocks are not free.
+static void _isfs_build_empty_super(isfshax_super* super, u32 super_count, const bool* bad,
+        const u32* boot_blocks, int boot_block_count)
+{
+    u32 super_start = NAND_BLOCK_COUNT - super_count * ISFSSUPER_CLUSTERS / BLOCK_CLUSTERS;
+
+    memset(super, 0, ISFSSUPER_SIZE);
+    memcpy(super->magic, "SFS!", 4);
+
+    for(u32 i = 0; i < CLUSTER_COUNT; i++)
+        super->fat[i] = FAT_CLUSTER_EMPTY;
+    for(u32 i = 0; i < ISFS_BOOT1_CLUSTERS; i++)
+        super->fat[i] = FAT_CLUSTER_RESERVED;
+    for(u32 i = super_start * BLOCK_CLUSTERS; i < CLUSTER_COUNT; i++)
+        super->fat[i] = FAT_CLUSTER_RESERVED;
+    for(int i = 0; i < boot_block_count; i++)
+        _isfs_mark_block(super, boot_blocks[i], FAT_CLUSTER_RESERVED);
+    if(bad){
+        for(u32 block = 0; block < NAND_BLOCK_COUNT; block++)
+            if(bad[block])
+                _isfs_mark_block(super, block, FAT_CLUSTER_BAD);
+    }
+
+    u32 pool = 0;
+    for(u32 block = super_start - 1; block >= ISFS_BOOT1_BLOCKS && pool < ISFS_RESERVED_POOL_BLOCKS; block--){
+        if(super->fat[block * BLOCK_CLUSTERS] != FAT_CLUSTER_EMPTY)
+            continue;
+        _isfs_mark_block(super, block, FAT_CLUSTER_RESERVED);
+        pool++;
+    }
+
+    isfs_fst* root = &super->fst[0];
+    root->name[0] = '/';
+    root->mode = 0x02; // directory
+    root->sub = 0xFFFF;
+    root->sib = 0xFFFF;
+}
 
 // Writes an empty filesystem to all superblock slots of redslc.
 // init_rednand() must have succeeded before.
@@ -750,23 +792,8 @@ int isfs_format_redslc(void)
     isfshax_super* super = memalign(NAND_DATA_ALIGN, ISFSSUPER_SIZE);
     if(!super)
         return -2;
-    memset(super, 0, ISFSSUPER_SIZE);
-
-    memcpy(super->magic, "SFS!", 4);
+    _isfs_build_empty_super(super, ctx->super_count, NULL, NULL, 0);
     super->generation = 1;
-
-    for(u32 i = 0; i < CLUSTER_COUNT; i++)
-        super->fat[i] = FAT_CLUSTER_EMPTY;
-    for(u32 i = 0; i < ISFS_BOOT_CLUSTERS; i++)
-        super->fat[i] = FAT_CLUSTER_RESERVED;
-    for(u32 i = CLUSTER_COUNT - ctx->super_count * ISFSSUPER_CLUSTERS; i < CLUSTER_COUNT; i++)
-        super->fat[i] = FAT_CLUSTER_RESERVED;
-
-    isfs_fst* root = &super->fst[0];
-    root->name[0] = '/';
-    root->mode = 0x16; // directory, owner none, group and other read
-    root->sub = 0xFFFF;
-    root->sib = 0xFFFF;
 
     // drop the old superblock from memory
     isfs_unmount(ISFSVOL_REDSLC);
@@ -781,6 +808,122 @@ int isfs_format_redslc(void)
     }
 
     free(super);
+    return res;
+}
+
+// spare byte 0 of the first two pages is the bad block marker
+static bool _isfs_has_bad_marker(u32 block)
+{
+    for(u32 page = 0; page < 2; page++){
+        memset(ecc_buf, 0, ECC_BUFFER_ALLOC);
+        if(nand_read_page(block * BLOCK_PAGES + page, slc_cluster_buf, ecc_buf) || ecc_buf[0] != 0xFF)
+            return true;
+    }
+    return false;
+}
+
+// Formats the SLC. boot1, the given additional boot1 blocks, bad blocks and
+// ISFShax superblocks are neither erased nor written.
+int isfs_format_slc(const u32* boot_blocks, int boot_block_count)
+{
+    isfs_ctx* ctx = &isfs[ISFSVOL_SLC];
+    u32 super_start = NAND_BLOCK_COUNT - ctx->super_count * ISFSSUPER_CLUSTERS / BLOCK_CLUSTERS;
+    static bool bad[NAND_BLOCK_COUNT];
+    static bool keep[NAND_BLOCK_COUNT];
+    memset(bad, 0, sizeof(bad));
+    memset(keep, 0, sizeof(keep));
+
+    for(int i = 0; i < ISFS_BOOT1_BLOCKS; i++)
+        keep[i] = true;
+    for(int i = 0; i < boot_block_count; i++){
+        if(boot_blocks[i] >= NAND_BLOCK_COUNT)
+            return -1;
+        keep[boot_blocks[i]] = true;
+    }
+
+    // collect everything needed from the old filesystem before unmounting it
+    u32 generation = 1;
+    if(isfs_init(ISFSVOL_SLC) >= 0){
+        u16* fat = _isfs_get_fat(ctx);
+        for(u32 i = 0; i < CLUSTER_COUNT; i++)
+            if(fat[i] == FAT_CLUSTER_BAD)
+                bad[i / BLOCK_CLUSTERS] = true;
+        // newer than all old ones, so a slot we fail to overwrite doesn't win
+        generation = _isfs_get_hdr(ctx)->generation + 1;
+    }
+    if(ctx->isfshax){
+        for(int i = 0; i < ISFSHAX_REDUNDANCY; i++){
+            u32 block = super_start + ctx->isfshax_slots[i] * ISFSSUPER_CLUSTERS / BLOCK_CLUSTERS;
+            if(block >= NAND_BLOCK_COUNT || block < super_start){
+                printf("ISFS: ISFShax superblock slot %d is out of bounds\n", ctx->isfshax_slots[i]);
+                return -1;
+            }
+            for(u32 j = 0; j < ISFSSUPER_CLUSTERS / BLOCK_CLUSTERS; j++){
+                bad[block + j] = true; // ISFShax slots are marked bad in the FAT
+                keep[block + j] = true;
+            }
+        }
+    }
+    isfs_unmount(ISFSVOL_SLC);
+
+    nand_initialize(ctx->bank);
+    printf("Scanning for bad blocks...\n");
+    for(u32 block = 0; block < NAND_BLOCK_COUNT; block++)
+        if(!keep[block] && _isfs_has_bad_marker(block))
+            bad[block] = true;
+
+    isfshax_super* super = memalign(NAND_DATA_ALIGN, ISFSSUPER_SIZE);
+    if(!super)
+        return -2;
+
+
+    printf("Erasing data blocks...\n");
+    for(u32 block = 2; block < super_start; block++){
+        if(keep[block] || bad[block])
+            continue;
+        if(nand_erase_block(block * BLOCK_PAGES) < 0){
+            printf("ISFS: failed to erase block 0x%lx, marking it bad\n", block);
+            bad[block] = true;
+        }
+        if(!(block % 0x100))
+            printf("Block 0x%lx / 0x%lx\n", block, super_start);
+    }
+    
+    _isfs_build_empty_super(super, ctx->super_count, bad, boot_blocks, boot_block_count);
+
+    ctx->version = 1;
+    isfs_load_keys(ctx);
+
+    printf("Writing superblocks...\n");
+    int res;
+    bool retry;
+    do {
+        retry = false;
+        res = -3;
+        super->generation = generation++;
+        for(u32 slot = 0; slot < ctx->super_count; slot++){
+            u32 cluster = CLUSTER_COUNT - (ctx->super_count - slot) * ISFSSUPER_CLUSTERS;
+            u32 block = cluster / BLOCK_CLUSTERS;
+            // skip slots which are bad, ISFShax or contain a boot1 copy
+            for(u32 j = 0; j < ISFSSUPER_CLUSTERS / BLOCK_CLUSTERS; j++)
+                if(bad[block + j] || keep[block + j])
+                    continue;
+
+            if(isfs_write_super(ctx, super, slot) < 0){
+                printf("ISFS: failed to write superblock %lu, marking it bad\n", slot);
+                for(u32 j = 0; j < ISFSSUPER_CLUSTERS / BLOCK_CLUSTERS; j++){
+                    bad[block + j] = true;
+                    _isfs_mark_block(super, block + j, FAT_CLUSTER_BAD);
+                }
+                retry = true; // rewrite all, so every copy knows about it
+            } else {
+                res = 0;
+            }
+        }
+    } while(retry);
+
+    free(super);
+    
     return res;
 }
 #endif //NAND_WRITE_ENABLED

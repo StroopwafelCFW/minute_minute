@@ -37,6 +37,7 @@
 #define CLUSTER_PAGES       8
 #define CLUSTER_SIZE        (PAGE_SIZE * CLUSTER_PAGES)
 #define CLUSTER_COUNT       (PAGE_COUNT / CLUSTER_PAGES)
+#define NAND_BLOCK_COUNT (CLUSTER_COUNT / BLOCK_CLUSTERS)
 
 void nand_irq(void);
 

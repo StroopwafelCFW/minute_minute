@@ -67,6 +67,7 @@ static void _dump_delete_scfm_slccmpt(void);
 static void _dump_delete_scfm_rednand(void);
 static void _dump_toggle_ivs(void);
 static void dump_format_redslc(void);
+static void dump_format_slc(void);
 
 // Forward declaration for the menu callback
 void dump_print_mlc_info_menu(void);
@@ -95,7 +96,6 @@ menu menu_dump = {
             {"Dump sys crash logs", &dump_logs_slc},
             {"Dump sys crash logs from redslc", &dump_logs_redslc},
             {"Format redNAND", &dump_format_rednand},
-            {"Format redSLC filesystem", &dump_format_redslc},
             {"Restore SLC.RAW", &dump_restore_slc_raw},
             {"Restore SLCCMPT.RAW", &dump_restore_slccmpt_raw},
             {"Restore BOOT1_SLC.RAW", &dump_restore_boot1_raw},
@@ -111,11 +111,13 @@ menu menu_dump = {
             {"Sync SEEPROM boot1 versions with NAND", &dump_sync_seeprom_boot1_versions},
             {"Set SEEPROM SATA device type", &dump_set_sata_type},
             {"Toggle ivs.bin", &_dump_toggle_ivs},
+            {"Format SLC filesystem", &dump_format_slc},
+            {"Format redSLC filesystem", &dump_format_redslc},
             {"Test SLC and Restore SLC.RAW", &dump_restore_test_slc_raw},
             {"Print SLC superblocks", &dump_print_slc_superblocks},
             {"Print MLC Info", &dump_print_mlc_info_menu},
     },
-    33, // number of options
+    34, // number of options
     0,
     0
 };
@@ -2321,6 +2323,71 @@ void dump_erase_mlc(void){
 erase_exit:
     console_power_to_exit();
 
+}
+
+static void dump_format_slc(void)
+{
+    gfx_clear(GFX_ALL, BLACK);
+    printf("Format SLC filesystem\n");
+    printf("You don't want to do this. STOP!\n");
+    if(console_abort_confirmation_power_no_eject_yes())
+        return;
+    printf("Seriously, this is a bad idea. STOP!\n");
+    if(console_abort_confirmation_power_no_eject_yes())
+        return;
+    printf("Only do this if you know exactly what you are doing STOP!\n");
+    if(console_abort_confirmation_power_no_eject_yes())
+        return;
+
+    bool mounted = isfs_init(ISFSVOL_SLC) >= 0;
+    // also valid if mounting failed after ISFShax was found
+    bool isfshax = isfs_get_volume(ISFSVOL_SLC)->isfshax;
+
+    if(!isfshax && !crypto_otp_is_de_Fused && !main_loaded_from_ptb){
+        printf("SLC format not allowed!\nNeither ISFShax nor defuse is detected\nSLC format would brick the console.\n");
+        goto format_exit;
+    }
+
+    // additional boot1 locations from SEEPROM, the standard ones are always kept
+    u32 boot_blocks[2];
+    int boot_block_count = 0;
+    seeprom_t decrypted;
+    crypto_read_seeprom();
+    if(crypto_decrypt_verify_seeprom_ptr(&decrypted, &seeprom)){
+        u16 sectors[2] = {decrypted.boot1_params.sector, decrypted.boot1_copy_params.sector};
+        for(int i = 0; i < 2; i++){
+            u32 block = sectors[i] & 0xFFF;
+            // upper bits clear means the copy is on SLCCMPT
+            if(!(sectors[i] >> 12) || block < ISFS_BOOT1_BLOCKS)
+                continue;
+            printf("Keeping non standard boot1 block 0x%lx\n", block);
+            boot_blocks[boot_block_count++] = block;
+        }
+    } else {
+        printf("SEEPROM invalid, only keeping the standard boot1 blocks\n");
+    }
+
+    if(isfshax)
+        printf("ISFShax superblocks will be kept\n");
+    else
+        printf("ISFShax not detected!\n");
+    if(!mounted)
+        printf("WARNING: SLC can't be mounted, bad blocks only known from\nthe NAND, not from the old filesystem\n");
+
+    printf("ALL FILES ON SLC WILL BE DELETED!\n");
+    printf("The console will not boot IOSU until the files are restored.\n");
+    printf("This includes scfm.img, so MLC may become inconsistent.\n");
+    smc_get_events(); // Eat all existing events
+    if(console_abort_confirmation_power_no_eject_yes())
+        goto format_exit;
+
+    if(isfs_format_slc(boot_blocks, boot_block_count))
+        printf("Format failed!\n");
+    else
+        printf("Format complete!\n");
+
+format_exit:
+    console_power_to_exit();
 }
 
 static void dump_format_redslc(void)
