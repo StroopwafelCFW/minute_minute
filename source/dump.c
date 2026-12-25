@@ -1533,6 +1533,7 @@ int _dump_restore_slc_raw(u32 bank, int boot1_only, bool nand_test)
             for(u32 slot=0; slot<ctx->super_count; slot++){
                 if(isfs_is_isfshax_super(ctx, slot))
                     found_isfshax_super++;
+            }
             if(found_isfshax_super != ISFSHAX_REDUNDANCY){
                 printf("Error: Found %d isfshax superblocks, expected %d\n", found_isfshax_super, ISFSHAX_REDUNDANCY);
                 return -7;
