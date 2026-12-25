@@ -2331,13 +2331,13 @@ static void dump_format_slc(void)
     gfx_clear(GFX_ALL, BLACK);
     printf("Format SLC filesystem\n");
     printf("You don't want to do this. STOP!\n");
-    if(console_abort_confirmation_power_no_eject_yes())
+    if(console_abort_confirmation_power_exit_eject_continue())
         return;
     printf("Seriously, this is a bad idea. STOP!\n");
-    if(console_abort_confirmation_power_no_eject_yes())
+    if(console_abort_confirmation_power_exit_eject_continue())
         return;
     printf("Only do this if you know exactly what you are doing STOP!\n");
-    if(console_abort_confirmation_power_no_eject_yes())
+    if(console_abort_confirmation_power_exit_eject_continue())
         return;
 
     bool mounted = isfs_init(ISFSVOL_SLC) >= 0;
