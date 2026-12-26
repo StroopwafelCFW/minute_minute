@@ -21,6 +21,7 @@ int _dump_mlc(u32 base);
 int _dump_slc(u32 base, u32 bank);
 int _dump_slc_raw(u32 bank, int boot1_only);
 void dump_erase_mlc(void);
+void dump_erase_slc(void);
 int _dump_restore_mlc(u32 base);
 
 int _dump_partition_rednand(void);

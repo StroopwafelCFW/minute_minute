@@ -113,6 +113,7 @@ menu menu_dump = {
             {"Toggle ivs.bin", &_dump_toggle_ivs},
             {"Format SLC filesystem", &dump_format_slc},
             {"Format redSLC filesystem", &dump_format_redslc},
+//            {"Erase SLC", &dump_erase_slc},
             {"Test SLC and Restore SLC.RAW", &dump_restore_test_slc_raw},
             {"Print SLC superblocks", &dump_print_slc_superblocks},
             {"Print MLC Info", &dump_print_mlc_info_menu},
@@ -1781,11 +1782,14 @@ int _dump_restore_slc_img(u32 bank, int boot1_only)
             return -4;
         }
 
-        isfs_hmac_meta seed = { .cluster = cluster };
-        int res = isfs_write_volume(ctx, cluster, BLOCK_CLUSTERS, ISFSVOL_FLAG_HMAC | ISFSVOL_FLAG_READBACK, &seed, file_buf);
-        if(res){
-            printf("Failed to program block: 0x%05lX\n", cluster / BLOCK_CLUSTERS);
-            program_failed++;
+        for(u32 copy = 0; copy < (boot1_only ? 2 : 1); copy++){
+            u32 target_cluster = cluster + copy * BLOCK_CLUSTERS;
+            isfs_hmac_meta seed = { .cluster = target_cluster };
+            int res = isfs_write_volume(ctx, target_cluster, BLOCK_CLUSTERS, ISFSVOL_FLAG_HMAC | ISFSVOL_FLAG_READBACK, &seed, file_buf);
+            if(res){
+                printf("Failed to program block: 0x%05lX\n", target_cluster / BLOCK_CLUSTERS);
+                program_failed++;
+            }
         }
         if((cluster % (BLOCK_CLUSTERS * 0x10)) == 0)
         {
@@ -2324,6 +2328,36 @@ void dump_erase_mlc(void){
 erase_exit:
     console_power_to_exit();
 
+}
+
+void dump_erase_slc(void){
+    gfx_clear(GFX_ALL, BLACK);
+    printf("Erase SLC\n");
+
+    if(!crypto_otp_is_de_Fused && !main_loaded_from_ptb){
+        printf("SLC Erase not allowed!\nNeither defuse nor PTB is detected\nErasing SLC completely would brick the console.\n");
+        goto erase_exit;
+    }
+
+    if (console_abort_confirmation_power_no_eject_yes())
+        goto erase_exit;
+
+    nand_initialize(NAND_BANK_SLC);
+
+    printf("Erasing...\n");
+
+    // skip the first two blocks, as they contain boot1 and boot1 copy
+    for(u32 page = 2*BLOCK_PAGES; page < NAND_MAX_PAGE; page += BLOCK_PAGES){
+        if((page & 0xFFF) == 0)
+            printf("Erase 0x%05lx/%05x\n", page, NAND_MAX_PAGE);
+        if(nand_erase_block(page) < 0)
+            printf("Failed to erase block 0x%lx\n", page / BLOCK_PAGES);
+    }
+
+    printf("SLC erase complete!\n");
+
+erase_exit:
+    console_power_to_exit();
 }
 
 static void dump_format_slc(void)
