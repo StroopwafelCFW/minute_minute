@@ -1431,7 +1431,7 @@ static u8* dump_get_new_super(FIL *f, isfs_ctx *ctx, bool *same_slots){
     return file_ctx.super;
 }
 
-static const u8 boot1_8378_sha1[20] = {
+static const u8 boot1_8377_sha1[20] = {
     0xef, 0x94, 0x3f, 0xf2, 0xb4, 0x30, 0x57, 0x6a, 0xdb, 0x2f,
     0x10, 0x5a, 0xa4, 0xe5, 0x76, 0x74, 0x42, 0x2c, 0x01, 0x88
 };
@@ -1453,8 +1453,8 @@ static bool _dump_check_boot1_allowed(const u8 *data, bool is_raw)
         sha_final(&ctx, sha);
     }
 
-    if (memcmp(sha, boot1_8378_sha1, sizeof(sha)) != 0) {
-        printf("Boot1 restore not allowed without defuse or PTB (only boot1 v8378 is allowed)!\n");
+    if (memcmp(sha, boot1_8377_sha1, sizeof(sha)) != 0) {
+        printf("Boot1 restore not allowed without defuse or PTB (only boot1 v8377 is allowed)!\n");
         return false;
     }
 
