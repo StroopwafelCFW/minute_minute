@@ -7,6 +7,7 @@
  *  This code is licensed to you under the terms of the GNU GPL, version 2;
  *  see file COPYING or http://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
  */
+#include "console.h"
 #include "types.h"
 #include "utils.h"
 #include "gfx.h"
@@ -1430,16 +1431,118 @@ static u8* dump_get_new_super(FIL *f, isfs_ctx *ctx, bool *same_slots){
     return file_ctx.super;
 }
 
-int _dump_restore_slc_raw(u32 bank, int boot1_only, bool nand_test)
+static const u8 boot1_8378_sha1[20] = {
+    0xef, 0x94, 0x3f, 0xf2, 0xb4, 0x30, 0x57, 0x6a, 0xdb, 0x2f,
+    0x10, 0x5a, 0xa4, 0xe5, 0x76, 0x74, 0x42, 0x2c, 0x01, 0x88
+};
+
+static bool _dump_check_boot1_allowed(const u8 *data, bool is_raw)
+{
+    if (crypto_otp_is_de_Fused || main_loaded_from_ptb)
+        return true;
+
+    u8 sha[20];
+    if (!is_raw) {
+        sha_hash(data, sha, (BOOT1_MAX_PAGE / 2) * PAGE_SIZE);
+    } else {
+        sha_ctx ctx;
+        sha_init(&ctx);
+        for (u32 page = 0; page < BOOT1_MAX_PAGE / 2; page++) {
+            sha_update(&ctx, data + page * (PAGE_SIZE + PAGE_SPARE_SIZE), PAGE_SIZE);
+        }
+        sha_final(&ctx, sha);
+    }
+
+    if (memcmp(sha, boot1_8378_sha1, sizeof(sha)) != 0) {
+        printf("Boot1 restore not allowed without defuse or PTB (only boot1 v8378 is allowed)!\n");
+        return false;
+    }
+
+    return true;
+}
+
+static void _dump_program_raw_block(u32 page_base, const u8 *block_buf, bool nand_test,
+                                    u32 *program_test_failed, u32 *program_test_failed_blocks,
+                                    u32 *erase_test_failed, u32 *erase_test_failed_blocks)
+{
+    #define PAGE_STRIDE (PAGE_SIZE + PAGE_SPARE_SIZE)
+
+    if (nand_test) {
+        bool is_badblock = false;
+        //Test if page can be fully programmed to 0
+        for (u32 page = 0; page < BLOCK_PAGES; page++) {
+            memset32(nand_page_buf, 0, PAGE_SIZE);
+            memset32(nand_ecc_buf, 0, PAGE_SPARE_SIZE);
+            nand_write_page(page_base + page, nand_page_buf, nand_ecc_buf);
+            memset32(nand_page_buf, 0xffffffff, PAGE_SIZE);
+            memset32(nand_ecc_buf, 0xffffffff, PAGE_SPARE_SIZE);
+            nand_read_page(page_base + page, nand_page_buf, nand_ecc_buf);
+            if (check_all32(nand_page_buf, PAGE_SIZE, 0)) {
+                printf("Page 0x%05lX failed program test\n", page_base + page);
+                (*program_test_failed)++;
+                if (!is_badblock) {
+                    is_badblock = true;
+                    (*program_test_failed_blocks)++;
+                }
+            }
+        }
+    }
+
+    nand_erase_block(page_base);
+
+    if (nand_test) {
+        bool is_badblock = false;
+        // Test if page can be fully erased to ff
+        for (u32 page = 0; page < BLOCK_PAGES; page++) {
+            memset32(nand_page_buf, 0, PAGE_SIZE);
+            memset32(nand_ecc_buf, 0, PAGE_SPARE_SIZE);
+            nand_read_page(page_base + page, nand_page_buf, nand_ecc_buf);
+            if (check_all32(nand_page_buf, PAGE_SIZE, 0xff)) {
+                printf("Page 0x%05lX failed erase test\n", page_base + page);
+                (*erase_test_failed)++;
+                if (!is_badblock) {
+                    is_badblock = true;
+                    (*erase_test_failed_blocks)++;
+                }
+            }
+        }
+    }
+
+    for (u32 page = 0; page < BLOCK_PAGES; page++) {
+        memcpy(nand_page_buf, &block_buf[page * PAGE_STRIDE], PAGE_STRIDE);
+        memcpy(nand_ecc_buf, &block_buf[(page * PAGE_STRIDE) + PAGE_SIZE], PAGE_SPARE_SIZE);
+        memcpy(nand_ecc_buf + PAGE_SPARE_SIZE, nand_ecc_buf + PAGE_SPARE_SIZE - 0x10, 0x10);
+
+        int is_cleared = 1;
+        for (int j = 0; j < PAGE_STRIDE; j++) {
+            if (block_buf[(page * PAGE_STRIDE) + j] != 0xFF) {
+                is_cleared = 0;
+                break;
+            }
+        }
+
+        // Don't need to program unprogrammed pages
+        if (!is_cleared) {
+            nand_write_page_raw(page_base + page, nand_page_buf, nand_ecc_buf);
+        }
+
+        nand_read_page(page_base + page, nand_page_buf, nand_ecc_buf);
+
+        if (memcmp(nand_page_buf, &block_buf[page * PAGE_STRIDE], PAGE_STRIDE)) {
+            printf("Failed to program page: 0x%05lX\n", page_base + page);
+        }
+    }
+
+    #undef PAGE_STRIDE
+}
+
+int _dump_restore_slc_raw(u32 bank, bool nand_test)
 {
     int ret = 0;
-    int boot1_is_half = 0;
 
     #define PAGE_STRIDE (PAGE_SIZE + PAGE_SPARE_SIZE)
     #define FILE_BUF_SIZE (BLOCK_PAGES * PAGE_STRIDE)
 
-
-    static u8 page_buf[PAGE_STRIDE] ALIGNED(64);
     static u8 file_buf[FILE_BUF_SIZE];
 
     sdcard_ack_card();
@@ -1451,11 +1554,11 @@ int _dump_restore_slc_raw(u32 bank, int boot1_only, bool nand_test)
     isfs_ctx *ctx = NULL;
     bool protect_isfshax = false;
     const char* name = NULL;
-    u32 boot1_page, boot1_copy_page;
+    u32 boot1_page = 0, boot1_copy_page = 0;
     switch(bank) {
         case NAND_BANK_SLC: name = "SLC";
         isfs_init(ISFSVOL_SLC);
-        if(!isfs_slc_has_isfshax_installed() && !crypto_otp_is_de_Fused && !main_loaded_from_ptb && !boot1_only){
+        if(!isfs_slc_has_isfshax_installed() && !crypto_otp_is_de_Fused && !main_loaded_from_ptb){
             printf("SLC Restore not allowed!\nNeither ISFShax nor defuse is detected\nSLC restore could brick the consolse.\n");
             return -5;
         }
@@ -1477,13 +1580,7 @@ int _dump_restore_slc_raw(u32 bank, int boot1_only, bool nand_test)
     }
 
     char path[64] = {0};
-
-    if (!boot1_only) {
-        sprintf(path, "%s.RAW", name);
-    }
-    else {
-        sprintf(path, "BOOT1_%s.RAW", name);
-    }
+    sprintf(path, "%s.RAW", name);
 
     // Make sure the user is dedicated (and require a difficult button press)
     smc_get_events(); // Eat all existing events
@@ -1504,18 +1601,15 @@ int _dump_restore_slc_raw(u32 bank, int boot1_only, bool nand_test)
         return -4;
     }
 
-    u64 nand_file_size_expected = (boot1_only ? BOOT1_MAX_PAGE : NAND_MAX_PAGE) * PAGE_STRIDE;
+    u64 nand_file_size_expected = NAND_MAX_PAGE * PAGE_STRIDE;
     u64 nand_file_size = f_size(&file);
-    if (nand_file_size != nand_file_size_expected && boot1_only && nand_file_size * 2 == nand_file_size_expected) {
-        nand_file_size_expected /= 2;
-        boot1_is_half = 1;
-    }
     if (nand_file_size != nand_file_size_expected) {
+        f_close(&file);
         printf("Invalid file size! Expected 0x%llx, got 0x%llx.\n", nand_file_size_expected, nand_file_size);
         return -3;
     }
 
-    u32 total_pages = boot1_only ?(boot1_is_half ? BOOT1_MAX_PAGE/2 : BOOT1_MAX_PAGE) : NAND_MAX_PAGE;
+    u32 total_pages = NAND_MAX_PAGE;
 
     if(!protect_isfshax){
         printf("Unmounting ISFSs\n");
@@ -1592,80 +1686,9 @@ int _dump_restore_slc_raw(u32 bank, int boot1_only, bool nand_test)
             }
         }
 
-        if(nand_test){
-            bool is_badblock = false;
-            //Test if page can be fully programmed to 0
-            for(u32 page=0; page < BLOCK_PAGES; page++){
-                memset32(nand_page_buf, 0, PAGE_SIZE);
-                memset32(nand_ecc_buf, 0, PAGE_SPARE_SIZE);
-                nand_write_page(page_base + page, nand_page_buf, nand_ecc_buf);
-                memset32(nand_page_buf, 0xffffffff, PAGE_SIZE);
-                memset32(nand_ecc_buf, 0xffffffff, PAGE_SPARE_SIZE);
-                // This might not be optional? Bug?
-                nand_read_page(page_base + page, nand_page_buf, nand_ecc_buf);
-                if(check_all32(nand_page_buf, PAGE_SIZE, 0)){
-                    printf("Page 0x%05lX failed program test\n", page_base + page);
-                    program_test_failed++;
-                    if(!is_badblock){
-                        is_badblock = true;
-                        program_test_failed_blocks++;
-                    }
-                }
-                //nand_correct(page_base + page, nand_page_buf, nand_
-            }
-        }
-
-        nand_erase_block(page_base);
-
-        if(nand_test){
-            bool is_badblock = false;
-            // Test if page can be fully erased to ff
-            for(u32 page=0; page < BLOCK_PAGES; page++){
-                memset32(nand_page_buf, 0, PAGE_SIZE);
-                memset32(nand_ecc_buf, 0, PAGE_SPARE_SIZE);
-                // This might not be optional? Bug?
-                nand_read_page(page_base + page, nand_page_buf, nand_ecc_buf);
-                if(check_all32(nand_page_buf, PAGE_SIZE, 0xff)){
-                    printf("Page 0x%05lX failed erase test\n", page_base + page);
-                    erase_test_failed++;
-                    if(!is_badblock){
-                        is_badblock = true;
-                        erase_test_failed_blocks++;
-                    }
-                }
-                //nand_correct(page_base + page, nand_page_buf, nand_
-            }
-        }
-
-        for(u32 page=0; page < BLOCK_PAGES; page++){
-            memcpy(nand_page_buf, &file_buf[page*PAGE_STRIDE], PAGE_STRIDE);
-            memcpy(nand_ecc_buf, &file_buf[(page*PAGE_STRIDE) + PAGE_SIZE], PAGE_SPARE_SIZE);
-            memcpy(nand_ecc_buf+PAGE_SPARE_SIZE, nand_ecc_buf+PAGE_SPARE_SIZE-0x10, 0x10);
-
-            int is_cleared = 1;
-            for (int j = 0; j < PAGE_STRIDE; j++)
-            {
-                if (file_buf[(page*PAGE_STRIDE)+j] != 0xFF) {
-                    is_cleared = 0;
-                    break;
-                }
-            }
-
-            // Don't need to program unprogrammed pages
-            if (!is_cleared) {
-
-                //nand_correct(page_base + page, nand_page_buf, nand_ecc_buf);
-                nand_write_page_raw(page_base + page, nand_page_buf, nand_ecc_buf);
-            }
-
-            // This might not be optional? Bug?
-            nand_read_page(page_base + page, nand_page_buf, nand_ecc_buf);
-            //nand_correct(page_base + page, nand_page_buf, nand_ecc_buf);
-
-            if (memcmp(nand_page_buf, &file_buf[page*PAGE_STRIDE], PAGE_STRIDE)) {
-                printf("Failed to program page: 0x%05lX\n", page_base + page);
-            }
-        }
+        _dump_program_raw_block(page_base, file_buf, nand_test,
+                                &program_test_failed, &program_test_failed_blocks,
+                                &erase_test_failed, &erase_test_failed_blocks);
 
         if((page_base % (BLOCK_PAGES * 0x10)) == 0)
         {
@@ -1695,8 +1718,85 @@ int _dump_restore_slc_raw(u32 bank, int boot1_only, bool nand_test)
     #undef FILE_BUF_SIZE
     #undef PAGE_STRIDE
 }
-// does not work for whole SLC, as the HMACs would be wrong
-int _dump_restore_slc_img(u32 bank, int boot1_only)
+int _dump_restore_boot1_raw(u32 bank)
+{
+    int ret = 0;
+    int boot1_is_half = 0;
+
+    #define PAGE_STRIDE (PAGE_SIZE + PAGE_SPARE_SIZE)
+    #define FILE_BUF_SIZE (BLOCK_PAGES * PAGE_STRIDE)
+
+    static u8 file_buf[FILE_BUF_SIZE];
+
+    sdcard_ack_card();
+    if(sdcard_check_card() != SDMMC_INSERTED) {
+        printf("SD card is not initialized.\n");
+        return -1;
+    }
+
+    const char* name = NULL;
+    switch(bank) {
+        case NAND_BANK_SLC: name = "SLC"; break;
+        case NAND_BANK_SLCCMPT: name = "SLCCMPT"; break;
+        default: return -2;
+    }
+
+    char path[64] = {0};
+    sprintf(path, "BOOT1_%s.RAW", name);
+
+    // Make sure the user is dedicated (and require a difficult button press)
+    smc_get_events(); // Eat all existing events
+    printf("Write sdmc:/%s to %s?\n", path, name);
+    if (console_abort_confirmation_power_no_eject_yes()) return 0;
+
+    FIL file = {0}; FRESULT fres = 0; UINT btx = 0;
+    fres = f_open(&file, path, FA_READ);
+    if(fres != FR_OK) {
+        printf("Failed to open %s (%d).\n", path, fres);
+        return -3;
+    }
+
+    u64 nand_file_size_expected = BOOT1_MAX_PAGE * PAGE_STRIDE;
+    u64 nand_file_size = f_size(&file);
+    if (nand_file_size != nand_file_size_expected && nand_file_size * 2 == nand_file_size_expected) {
+        nand_file_size_expected /= 2;
+        boot1_is_half = 1;
+    }
+    if (nand_file_size != nand_file_size_expected) {
+        f_close(&file);
+        printf("Invalid file size! Expected 0x%llx, got 0x%llx.\n", nand_file_size_expected, nand_file_size);
+        return -3;
+    }
+
+    u32 total_pages = boot1_is_half ? BOOT1_MAX_PAGE / 2 : BOOT1_MAX_PAGE;
+    memset(file_buf, 0xFF, FILE_BUF_SIZE);
+    fres = f_read(&file, file_buf, total_pages * PAGE_STRIDE, &btx);
+    f_close(&file);
+    if(fres != FR_OK || btx != total_pages * PAGE_STRIDE) {
+        printf("Failed to read %s (%d).\n", path, fres);
+        return -4;
+    }
+
+    if (!_dump_check_boot1_allowed(file_buf, true)) {
+        return -6;
+    }
+
+    printf("Initializing %s...\n", name);
+    nand_initialize(bank);
+
+    u32 dummy = 0;
+    _dump_program_raw_block(0, file_buf, false, &dummy, &dummy, &dummy, &dummy);
+    _dump_program_raw_block(BLOCK_PAGES, file_buf, false, &dummy, &dummy, &dummy, &dummy);
+
+    _dump_sync_seeprom_boot1_versions();
+
+    return ret;
+
+    #undef FILE_BUF_SIZE
+    #undef PAGE_STRIDE
+}
+
+int _dump_restore_boot1_img(u32 bank)
 {
     int ret = 0;
     int boot1_is_half = 0;
@@ -1726,12 +1826,7 @@ int _dump_restore_slc_img(u32 bank, int boot1_only)
     }
 
     char path[64] = {0};
-    if (!boot1_only) {
-        sprintf(path, "%s.IMG", name);
-    }
-    else {
-        sprintf(path, "BOOT1_%s.IMG", name);
-    }
+    sprintf(path, "BOOT1_%s.IMG", name);
 
     // Make sure the user is dedicated (and require a difficult button press)
     smc_get_events(); // Eat all existing events
@@ -1745,66 +1840,45 @@ int _dump_restore_slc_img(u32 bank, int boot1_only)
         return -3;
     }
 
-    fres = f_read(&file, file_buf, PAGE_SIZE, &btx);
-    if(fres != FR_OK || btx != PAGE_SIZE) {
-        f_close(&file);
-        printf("Failed to read %s (%d).\n", path, fres);
-        return -4;
-    }
-    fres = f_rewind(&file);
-    if(fres != FR_OK) {
-        f_close(&file);
-        printf("Failed to rewind %s (%d).\n", path, fres);
-        return -3;
-    }
-
-    u64 nand_file_size_expected = (boot1_only ? BOOT1_MAX_PAGE : NAND_MAX_PAGE) * PAGE_SIZE;
+    u64 nand_file_size_expected = BOOT1_MAX_PAGE * PAGE_SIZE;
     u64 nand_file_size = f_size(&file);
-    if (nand_file_size != nand_file_size_expected && boot1_only && nand_file_size * 2 == nand_file_size_expected) {
+    if (nand_file_size != nand_file_size_expected && nand_file_size * 2 == nand_file_size_expected) {
         nand_file_size_expected /= 2;
         boot1_is_half = 1;
     }
     if (nand_file_size != nand_file_size_expected) {
+        f_close(&file);
         printf("Invalid file size! Expected 0x%llx, got 0x%llx.\n", nand_file_size_expected, nand_file_size);
         return -3;
+    }
+
+    const u32 total_pages = boot1_is_half ? BOOT1_MAX_PAGE / 2 : BOOT1_MAX_PAGE;
+    memset(file_buf, 0xFF, FILE_BUF_SIZE);
+    fres = f_read(&file, file_buf, total_pages * PAGE_SIZE, &btx);
+    f_close(&file);
+    if(fres != FR_OK || btx != total_pages * PAGE_SIZE) {
+        printf("Failed to read %s (%d).\n", path, fres);
+        return -4;
+    }
+
+    if (!_dump_check_boot1_allowed(file_buf, false)) {
+        return -6;
     }
 
     printf("Initializing %s...\n", name);
 
     u32 program_failed = 0;
-
-    const u32 total_pages = boot1_only ?(boot1_is_half ? BOOT1_MAX_PAGE/2 : BOOT1_MAX_PAGE) : NAND_MAX_PAGE;
-    for(u32 cluster=0; cluster < total_pages / CLUSTER_PAGES; cluster += BLOCK_CLUSTERS){
-        fres = f_read(&file, file_buf, FILE_BUF_SIZE, &btx);
-        if(fres != FR_OK || btx != min(FILE_BUF_SIZE, (total_pages-cluster * CLUSTER_PAGES) * PAGE_SIZE)) {
-            f_close(&file);
-            printf("Failed to read %s (%d).\n", path, fres);
-            return -4;
+    for(u32 copy = 0; copy < 2; copy++){
+        u32 target_cluster = copy * BLOCK_CLUSTERS;
+        isfs_hmac_meta seed = { .cluster = target_cluster };
+        int res = isfs_write_volume(ctx, target_cluster, BLOCK_CLUSTERS, ISFSVOL_FLAG_HMAC | ISFSVOL_FLAG_READBACK, &seed, file_buf);
+        if(res){
+            printf("Failed to program block: 0x%05lX\n", target_cluster / BLOCK_CLUSTERS);
+            program_failed++;
         }
-
-        for(u32 copy = 0; copy < (boot1_only ? 2 : 1); copy++){
-            u32 target_cluster = cluster + copy * BLOCK_CLUSTERS;
-            isfs_hmac_meta seed = { .cluster = target_cluster };
-            int res = isfs_write_volume(ctx, target_cluster, BLOCK_CLUSTERS, ISFSVOL_FLAG_HMAC | ISFSVOL_FLAG_READBACK, &seed, file_buf);
-            if(res){
-                printf("Failed to program block: 0x%05lX\n", target_cluster / BLOCK_CLUSTERS);
-                program_failed++;
-            }
-        }
-        if((cluster % (BLOCK_CLUSTERS * 0x10)) == 0)
-        {
-            printf("%s: Page 0x%05lX / 0x%05lX completed\n", name, cluster * CLUSTER_PAGES, total_pages);
-        }
-
     }
 
-    fres = f_close(&file);
-    if(fres != FR_OK) {
-        printf("Failed to close %s (%d).\n", path, fres);
-        ret = -5;
-    }
-
-    printf("%u pages failed to program\n", program_failed);
+    printf("%u blocks failed to program\n", program_failed);
 
     _dump_sync_seeprom_boot1_versions();
 
@@ -2120,7 +2194,7 @@ void dump_restore_slc_raw(void)
     if (console_abort_confirmation_power_no_eject_yes())
         return;
 
-    res = _dump_restore_slc_raw(NAND_BANK_SLC, 0, false);
+    res = _dump_restore_slc_raw(NAND_BANK_SLC, false);
     if(res) {
         printf("Failed to restore SLC.RAW (%d)!\n", res);
         goto slc_exit;
@@ -2137,26 +2211,9 @@ void dump_restore_test_slc_raw(void)
     gfx_clear(GFX_ALL, BLACK);
     printf("Testing SLC and Restoring SLC.RAW...\n");
 
-    res = _dump_restore_slc_raw(NAND_BANK_SLC, 0, true);
+    res = _dump_restore_slc_raw(NAND_BANK_SLC, true);
     if(res) {
         printf("Failed to restore SLC.RAW (%d)!\n", res);
-        goto slc_exit;
-    }
-
-slc_exit:
-    console_power_to_exit();
-}
-// does not work, as the HMACs would be wrong
-void dump_restore_slc_img(void)
-{
-    int res = 0;
-
-    gfx_clear(GFX_ALL, BLACK);
-    printf("Testing SLC and Restoring SLC.IMG...\n");
-
-    res = _dump_restore_slc_img(NAND_BANK_SLC, 0);
-    if(res) {
-        printf("Failed to restore SLC.IMG (%d)!\n", res);
         goto slc_exit;
     }
 
@@ -2171,7 +2228,7 @@ void dump_restore_slccmpt_raw(void)
     gfx_clear(GFX_ALL, BLACK);
     printf("Restoring SLCCMPT.RAW...\n");
 
-    res = _dump_restore_slc_raw(NAND_BANK_SLCCMPT, 0, false);
+    res = _dump_restore_slc_raw(NAND_BANK_SLCCMPT, false);
     if(res) {
         printf("Failed to restore SLCCMPT.RAW (%d)!\n", res);
         goto slc_exit;
@@ -2188,7 +2245,7 @@ void dump_restore_boot1_raw(void)
     gfx_clear(GFX_ALL, BLACK);
     printf("Restoring BOOT1_SLC.RAW...\n");
 
-    res = _dump_restore_slc_raw(NAND_BANK_SLC, 1, false);
+    res = _dump_restore_boot1_raw(NAND_BANK_SLC);
     if(res) {
         printf("Failed to restore BOOT1_SLC.RAW (%d)!\n", res);
         goto slc_exit;
@@ -2205,7 +2262,7 @@ void dump_restore_boot1_vwii_raw(void)
     gfx_clear(GFX_ALL, BLACK);
     printf("Restoring BOOT1_SLCCMPT.RAW...\n");
 
-    res = _dump_restore_slc_raw(NAND_BANK_SLCCMPT, 1, false);
+    res = _dump_restore_boot1_raw(NAND_BANK_SLCCMPT);
     if(res) {
         printf("Failed to restore BOOT1_SLCCMPT.RAW (%d)!\n", res);
         goto slc_exit;
@@ -2222,7 +2279,7 @@ void dump_restore_boot1_img(void)
     gfx_clear(GFX_ALL, BLACK);
     printf("Restoring BOOT1_SLC.IMG...\n");
 
-    res = _dump_restore_slc_img(NAND_BANK_SLC, 1);
+    res = _dump_restore_boot1_img(NAND_BANK_SLC);
     if(res) {
         printf("Failed to restore BOOT1_SLC.IMG (%d)!\n", res);
         goto slc_exit;
@@ -2239,7 +2296,7 @@ void dump_restore_boot1_vwii_img(void)
     gfx_clear(GFX_ALL, BLACK);
     printf("Restoring BOOT1_SLCCMPT.IMG...\n");
 
-    res = _dump_restore_slc_img(NAND_BANK_SLCCMPT, 1);
+    res = _dump_restore_boot1_img(NAND_BANK_SLCCMPT);
     if(res) {
         printf("Failed to restore BOOT1_SLCCMPT.IMG (%d)!\n", res);
         goto slc_exit;
