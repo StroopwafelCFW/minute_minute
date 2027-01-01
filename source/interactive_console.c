@@ -1046,13 +1046,12 @@ void intcon_show(void)
                 }
             }
         }
+        //Allow using POWER or EJECT to exit the debug console.
+        u8 input = smc_get_events();
 
-        //u8 input = smc_get_events();
-
-        //TODO: Double press to go back? Or just add "Back" options
-
-        //if(input & SMC_EJECT_BUTTON) menu_select();
-        //if(input & SMC_POWER_BUTTON) menu_next_selection();
+        if (input & (SMC_POWER_BUTTON | SMC_EJECT_BUTTON)) {
+            intcon_active = 0;
+        }
     }
 }
 
