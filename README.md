@@ -49,6 +49,13 @@ podman run --rm -v ${PWD}:/project minute-builder /bin/bash -c "make -f Makefile
 podman run --rm -v ${PWD}:/project minute-builder /bin/bash -c "make -f Makefile.boot1 clean && make clean && make -f Makefile.fastboot clean
 ```
 
+### Build-time defines
+
+Extra C flags can be passed with `EXTRA_CFLAGS`, e.g. `make EXTRA_CFLAGS='-DFOO=1'`. One define is special:
+
+- `MINUTE_SEEPROM_KEY=0x...,0x...,0x...,0x...`: the SEEPROM encryption key as four 32-bit words, e.g. `make EXTRA_CFLAGS=-DMINUTE_SEEPROM_KEY=0x00112233,0x44556677,0x8899aabb,0xccddeeff`. The words are the 16 key bytes from `otp.bin` (offset 0xA0), grouped four bytes at a time in order. On defused consoles the OTP region holding this key can't be read, and without `otp.bin` there is no other source for it - e.g. a defused console with a freshly soldered SLC has no boot1 to run PRSHhax with, so `otp.bin` can't be dumped at all. If defined, the key is used when (and only when) no key could be obtained from the OTP or `otp.bin`. Note that this embeds the key in the binary - only build with it if you intend to.
+
+
 ## redNAND
 
 redNAND allows replacing one or more of the Wii Us internal storage devices (SLCCMPT, SLC, MLC) with partitions on the SD card. redNAND is implemented in stroopwafel, but configured through minute. The SLC and SLCCMPT partition are without the ECC/HMAC data. \

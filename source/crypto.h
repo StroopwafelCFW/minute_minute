@@ -158,6 +158,16 @@ typedef struct __attribute__((packed)) {
     u8 reserved[32];
 } bc_t;
 
+// One boot1 SEEPROM slot: 12 bytes of params + CRC32 over them, i.e.
+// exactly one 16-byte AES block (the CRC sits at offset 12, naturally
+// 4-aligned, so packing changes nothing).
+typedef struct __attribute__((packed)) {
+    u16 version;
+    u16 sector;
+    u8 empty[8];
+    u32 crc32;
+} boot1_params_t;
+
 typedef struct
 {
     u8 _empty1[18];
@@ -226,19 +236,9 @@ typedef struct
     } hw_params;
     u32 hw_params_crc32;
 
-    struct __attribute__((packed)) {
-        u16 version;
-        u16 sector;
-        u8 empty[8];
-    } boot1_params;
-    u32 boot1_params_crc32;
+    boot1_params_t boot1_params;
 
-    struct __attribute__((packed)) {
-        u16 version;
-        u16 sector;
-        u8 empty[8];
-    } boot1_copy_params;
-    u32 boot1_copy_params_crc32;
+    boot1_params_t boot1_copy_params;
 
     u8 _empty4[16];
 } __attribute__((packed)) seeprom_t;
@@ -256,7 +256,8 @@ int crypto_check_de_Fused();
 void crypto_initialize();
 void crypto_read_seeprom(void);
 void crypto_decrypt_seeprom(void);
-int crypto_decrypt_verify_seeprom_ptr(seeprom_t* pOut, seeprom_t* pSeeprom);
+int crypto_decrypt_verify_seeprom_ptr(seeprom_t* pOut, seeprom_t* pSeeprom, int *bad_boot1_mask);
+int crypto_encrypt_seeprom_slot(seeprom_t* pOut, seeprom_t* pSeeprom, bool secondary);
 int crypto_encrypt_verify_seeprom_ptr(seeprom_t* pOut, seeprom_t* pSeeprom);
 
 void aes_reset(void);

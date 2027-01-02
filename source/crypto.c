@@ -132,20 +132,50 @@ static void aes_partial_overwrite(u8* src, u8* dst) {
 }
 #endif
 
+// Optional build-time SEEPROM key, for consoles where the OTP can't be read
+// and there is no otp.bin, e.g.:
+//   make EXTRA_CFLAGS=-DMINUTE_SEEPROM_KEY=0x00112233,0x44556677,0x8899aabb,0xccddeeff
+// The four 32-bit words are the 16 key bytes from otp.bin (offset 0xA0),
+// grouped four bytes at a time in order (big-endian, matching how the target
+// stores them). Defused consoles can't read the OTP region that holds the
+// SEEPROM key, and without otp.bin there is no other source for it - e.g. a
+// defused console with a freshly soldered SLC has no boot1 to run PRSHhax
+// with, so otp.bin can't be dumped at all. Only fills in the key when the
+// OTP-derived one is missing; a loaded otp.bin always wins (it overwrites the
+// OTP struct after this ran). Never ship a binary built with this unless you
+// intend to.
+#ifdef MINUTE_SEEPROM_KEY
+
+static void crypto_apply_buildtime_seeprom_key(void)
+{
+    static const u8 zero_key[16] = {0};
+    if (memcmp(otp.seeprom_key, zero_key, sizeof(zero_key)) != 0)
+        return;
+
+    static const u32 key_words[4] = { MINUTE_SEEPROM_KEY };
+    memcpy(otp.seeprom_key, key_words, sizeof(key_words));
+    printf("SEEPROM key taken from the build-time MINUTE_SEEPROM_KEY define.\n");
+}
+
+#else
+static void crypto_apply_buildtime_seeprom_key(void) {}
+#endif // MINUTE_SEEPROM_KEY
+
 void crypto_initialize(void)
 {
     #ifndef MINUTE_BOOT1
 	// Perform partial overwrite attack before using the AES engine.
-   	static u8 block_in[0x10] ALIGNED(16);
-   	memset(block_in, 0, sizeof(block_in));
-   	aes_partial_overwrite(block_in, partial_overwrite_data);
-   	// If first two blocks are identical, key got wiped in the engine so throw it away.
-   	if (memcmp(&partial_overwrite_data[0], &partial_overwrite_data[0x10], 0x10) == 0) {
+	static u8 block_in[0x10] ALIGNED(16);
+	memset(block_in, 0, sizeof(block_in));
+	aes_partial_overwrite(block_in, partial_overwrite_data);
+	// If first two blocks are identical, key got wiped in the engine so throw it away.
+	if (memcmp(&partial_overwrite_data[0], &partial_overwrite_data[0x10], 0x10) == 0) {
   		memset(partial_overwrite_data, 0, sizeof(partial_overwrite_data));
 	}
 	#endif // MINUTE_BOOT1
 	
     crypto_read_otp();
+    crypto_apply_buildtime_seeprom_key();
     crypto_read_seeprom();
 
     aes_reset();
@@ -156,7 +186,7 @@ void crypto_initialize(void)
 
 void crypto_decrypt_seeprom()
 {
-    crypto_decrypt_verify_seeprom_ptr(&seeprom_decrypted, &seeprom);
+    crypto_decrypt_verify_seeprom_ptr(&seeprom_decrypted, &seeprom, NULL);
 }
 
 int crypto_verify_seeprom_ptr(seeprom_t* pSeeprom)
@@ -188,7 +218,8 @@ int crypto_verify_seeprom_ptr(seeprom_t* pSeeprom)
     return 1;
 }
 
-int crypto_decrypt_verify_seeprom_ptr(seeprom_t* pOut, seeprom_t* pSeeprom)
+// Decrypt the three encrypted SEEPROM blocks into pOut (no verification).
+static void _crypto_decrypt_seeprom_blocks(seeprom_t* pOut, seeprom_t* pSeeprom)
 {
     static u8 seeprom_tmp[0x10] ALIGNED(16);
 
@@ -196,7 +227,6 @@ int crypto_decrypt_verify_seeprom_ptr(seeprom_t* pOut, seeprom_t* pSeeprom)
     aes_reset();
     aes_set_key(otp.seeprom_key);
 
-    // Decrypt the three SEEPROM blocks
     aes_empty_iv();
     memcpy(seeprom_tmp, &pOut->hw_params, 0x10);
     aes_decrypt(seeprom_tmp, seeprom_tmp, 1, 0);
@@ -211,12 +241,25 @@ int crypto_decrypt_verify_seeprom_ptr(seeprom_t* pOut, seeprom_t* pSeeprom)
     memcpy(seeprom_tmp, &pOut->boot1_copy_params, 0x10);
     aes_decrypt(seeprom_tmp, seeprom_tmp, 1, 0);
     memcpy(&pOut->boot1_copy_params, seeprom_tmp, 0x10);
+}
+
+// Returns 1 when the SEEPROM verifies (hw_params CRC and non-encrypted
+// fields OK, at most one bad boot1 checksum). When bad_boot1_mask is 
+// non-NULL it receives the bad boot1 slot bits (2 = primary, 4 = secondary),
+//  whether or not verification passes.
+int crypto_decrypt_verify_seeprom_ptr(seeprom_t* pOut, seeprom_t* pSeeprom, int *bad_boot1_mask)
+{
+    _crypto_decrypt_seeprom_blocks(pOut, pSeeprom);
 
     u32 crc_1 = crc32(&pOut->hw_params, 0xC);
     u32 crc_2 = crc32(&pOut->boot1_params, 0xC);
     u32 crc_3 = crc32(&pOut->boot1_copy_params, 0xC);
 
-    if (crc_1 == pOut->hw_params_crc32 && crc_2 == pOut->boot1_params_crc32 && crc_3 == pOut->boot1_copy_params_crc32 && crypto_verify_seeprom_ptr(pOut)) {
+    int bad = (crc_2 != pOut->boot1_params.crc32 ? 2 : 0) |
+              (crc_3 != pOut->boot1_copy_params.crc32 ? 4 : 0);
+    if (bad_boot1_mask)
+        *bad_boot1_mask = bad;
+    if (crc_1 == pOut->hw_params_crc32 && !(bad & (bad - 1)) && crypto_verify_seeprom_ptr(pOut)) {
         return 1;
     }
 
@@ -230,6 +273,31 @@ int crypto_decrypt_verify_seeprom_ptr(seeprom_t* pOut, seeprom_t* pSeeprom)
     return 0;
 }
 
+
+// Encrypt only one boot1 params block into pOut (no CRC checks, so a
+// deliberately bad CRC can be written). Each block is encrypted
+// independently with an empty IV, so other blocks are unaffected.
+// Returns 1.
+int crypto_encrypt_seeprom_slot(seeprom_t* pOut, seeprom_t* pSeeprom, bool secondary)
+{
+    static u8 seeprom_tmp[0x10] ALIGNED(16);
+
+    memcpy(pOut, pSeeprom, sizeof(*pSeeprom));
+    aes_reset();
+    aes_set_key(otp.seeprom_key);
+    aes_empty_iv();
+    if (secondary) {
+        memcpy(seeprom_tmp, &pOut->boot1_copy_params, 0x10);
+        aes_encrypt(seeprom_tmp, seeprom_tmp, 1, 0);
+        memcpy(&pOut->boot1_copy_params, seeprom_tmp, 0x10);
+    } else {
+        memcpy(seeprom_tmp, &pOut->boot1_params, 0x10);
+        aes_encrypt(seeprom_tmp, seeprom_tmp, 1, 0);
+        memcpy(&pOut->boot1_params, seeprom_tmp, 0x10);
+    }
+    return 1;
+}
+
 int crypto_encrypt_verify_seeprom_ptr(seeprom_t* pOut, seeprom_t* pSeeprom)
 {
     seeprom_t extra_verify;
@@ -241,7 +309,7 @@ int crypto_encrypt_verify_seeprom_ptr(seeprom_t* pOut, seeprom_t* pSeeprom)
     u32 crc_2 = crc32(&pOut->boot1_params, 0xC);
     u32 crc_3 = crc32(&pOut->boot1_copy_params, 0xC);
 
-    if (crc_1 != pOut->hw_params_crc32 || crc_2 != pOut->boot1_params_crc32 || crc_3 != pOut->boot1_copy_params_crc32 || !crypto_verify_seeprom_ptr(pOut)) {
+    if (crc_1 != pOut->hw_params_crc32 || crc_2 != pOut->boot1_params.crc32 || crc_3 != pOut->boot1_copy_params.crc32 || !crypto_verify_seeprom_ptr(pOut)) {
         printf("SEEPROM failed to verify!\n");
         printf("(Check your otp.bin?)\n");
         printf("Hardware params         calc: %08x stored: %08x\n", crc_1, pOut->hw_params_crc32);
@@ -273,7 +341,7 @@ int crypto_encrypt_verify_seeprom_ptr(seeprom_t* pOut, seeprom_t* pSeeprom)
     memcpy(&pOut->boot1_copy_params, seeprom_tmp, 0x10);
 
     // Juuust in case
-    return crypto_decrypt_verify_seeprom_ptr(&extra_verify, pOut);
+    return crypto_decrypt_verify_seeprom_ptr(&extra_verify, pOut, NULL);
 }
 
 static int _aes_irq = 0;

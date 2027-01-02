@@ -67,6 +67,8 @@ static void _dump_delete_scfm(void);
 static void _dump_delete_scfm_slccmpt(void);
 static void _dump_delete_scfm_rednand(void);
 static void _dump_toggle_ivs(void);
+static void dump_corrupt_primary_boot1_checksum(void);
+static int _dump_seeprom_write_boot1_slot(bool secondary, u16 new_version, u16 sector);
 static void dump_format_redslc(void);
 static void dump_format_slc(void);
 
@@ -91,18 +93,16 @@ menu menu_dump = {
             {"Dump AES engine partial overwrite data", &dump_partial_overwrite},
             {"Dump SLC.RAW", &dump_slc_raw},
             {"Dump SLCCMPT.RAW", &dump_slccmpt_raw},
-            {"Dump BOOT1_SLC.RAW", &dump_boot1_raw},
-            {"Dump BOOT1_SLCCMPT.RAW", &dump_boot1_vwii_raw},
+            //{"Dump BOOT1_SLC.RAW", &dump_boot1_raw},
+            //{"Dump BOOT1_SLCCMPT.RAW", &dump_boot1_vwii_raw},
             {"Dump factory log", &dump_factory_log},
             {"Dump sys crash logs", &dump_logs_slc},
             {"Dump sys crash logs from redslc", &dump_logs_redslc},
             {"Format redNAND", &dump_format_rednand},
             {"Restore SLC.RAW", &dump_restore_slc_raw},
             {"Restore SLCCMPT.RAW", &dump_restore_slccmpt_raw},
-            {"Restore BOOT1_SLC.RAW", &dump_restore_boot1_raw},
-            {"Restore BOOT1_SLCCMPT.RAW", &dump_restore_boot1_vwii_raw},
-            {"Restore BOOT1_SLC.IMG", &dump_restore_boot1_img},
-            {"Restore BOOT1_SLCCMPT.IMG", &dump_restore_boot1_vwii_img},
+            {"Flash boot1_slc.img", &dump_restore_boot1_img},
+            {"Flash boot1_slccmpt.img", &dump_restore_boot1_vwii_img},
             {"Restore seeprom.bin", &dump_restore_seeprom},
             {"Erase MLC", &dump_erase_mlc},
             {"Delete scfm.img", &_dump_delete_scfm},
@@ -110,16 +110,17 @@ menu menu_dump = {
             {"Delete redNAND scfm.img", &_dump_delete_scfm_rednand},
             {"Restore redNAND MLC", &dump_restore_rednand},
             {"Sync SEEPROM boot1 versions with NAND", &dump_sync_seeprom_boot1_versions},
+            //{"[TEST] Corrupt primary boot1 checksum in SEEPROM", &dump_corrupt_primary_boot1_checksum},
             {"Set SEEPROM SATA device type", &dump_set_sata_type},
             {"Toggle ivs.bin", &_dump_toggle_ivs},
             {"Format SLC filesystem", &dump_format_slc},
             {"Format redSLC filesystem", &dump_format_redslc},
-//            {"Erase SLC", &dump_erase_slc},
+            {"Erase SLC", &dump_erase_slc},
             {"Test SLC and Restore SLC.RAW", &dump_restore_test_slc_raw},
             {"Print SLC superblocks", &dump_print_slc_superblocks},
             {"Print MLC Info", &dump_print_mlc_info_menu},
     },
-    34, // number of options
+    30, // number of options
     0,
     0
 };
@@ -609,21 +610,23 @@ ret:
 
 void _dump_sync_seeprom_boot1_versions(void)
 {
-    seeprom_t crypt_verify;
-    seeprom_t readback_verify;
-
     crypto_read_seeprom();
 
-    if (!crypto_decrypt_verify_seeprom_ptr(&seeprom_decrypted, &seeprom)) {
+    if (!crypto_decrypt_verify_seeprom_ptr(&seeprom_decrypted, &seeprom, NULL)) {
         printf("\nSEEPROM failed to verify!\n");
         printf("boot1 version cannot be written to SEEPROM without a valid otp.bin!\n");
-        goto ret;
+        return;
     }
 
-    int needs_sync = 0;
-
+    // Desired versions are kept in locals only; the slot write below
+    // is the single place that mutates seeprom_decrypted (version,
+    // sector, padding, checksum).
     u16 original_version_1 = seeprom_decrypted.boot1_params.version;
     u16 original_version_2 = seeprom_decrypted.boot1_copy_params.version;
+    u16 new_version_1 = original_version_1;
+    u16 new_version_2 = original_version_2;
+    bool sync_primary = false;
+    bool sync_secondary = false;
 
     {
         int bank = NAND_BANK_SLC;
@@ -644,8 +647,8 @@ void _dump_sync_seeprom_boot1_versions(void)
             printf("Change SEEPROM boot1 version from v%u to v%u?\n", seeprom_decrypted.boot1_params.version, hdr->version);
             if(console_abort_confirmation_power_no_eject_yes()) return;
 
-            needs_sync = 1;
-            seeprom_decrypted.boot1_params.version = hdr->version;
+            sync_primary = true;
+            new_version_1 = hdr->version;
         }
     }
 
@@ -670,92 +673,48 @@ void _dump_sync_seeprom_boot1_versions(void)
 
             if(console_abort_confirmation_power_no_eject_yes()) return;
 
-            needs_sync = 1;
-            seeprom_decrypted.boot1_copy_params.version = hdr->version;
+            sync_secondary = true;
+            new_version_2 = hdr->version;
         }
     }
 
-    if (!needs_sync) {
+    if (!sync_primary && !sync_secondary) {
         printf("SEEPROM boot1 versions are already synced with NAND\n");
         return;
     }
 
-    seeprom_decrypted.hw_params_crc32 = crc32(&seeprom_decrypted.hw_params, 0xC);
-    seeprom_decrypted.boot1_params_crc32 = crc32(&seeprom_decrypted.boot1_params, 0xC);
-    seeprom_decrypted.boot1_copy_params_crc32 = crc32(&seeprom_decrypted.boot1_copy_params, 0xC);
-
     if (!mandatory_seeprom_otp_backups()) {
         printf("The mandatory SEEPROM/OTP backups are mandatory.\n");
-        goto ret;
+        return;
     }
     printf("Done making mandatory backups.\n");
 
-    if (!crypto_encrypt_verify_seeprom_ptr(&seeprom, &seeprom_decrypted)) {
-        goto ret;
-    }
-    printf("Done verifying.\n");
-
     {
         printf("\n\nSEEPROM will be synced to the following versions:\n");
-        printf("Primary:   v%u -> v%u\n", original_version_1, seeprom_decrypted.boot1_params.version);
-        printf("Secondary: v%u -> v%u\n", original_version_2, seeprom_decrypted.boot1_copy_params.version);
+        printf("Primary:   v%u -> v%u\n", original_version_1, new_version_1);
+        printf("Secondary: v%u -> v%u\n", original_version_2, new_version_2);
         printf("Write these values to SEEPROM?\n");
 
         if(console_abort_confirmation_power_no_eject_yes()) return;
     }
 
-    //seeprom_write(&seeprom.hw_params, (((u32)&seeprom.hw_params) - ((u32)&seeprom) / 2), 0x30/2);
-    seeprom_write(&seeprom, 0, sizeof(seeprom)/2);
-    udelay(10);
-    seeprom_read(&readback_verify, 0, sizeof(readback_verify)/2);
-
-    int has_issues = 0;
-    if (memcmp(&seeprom, &readback_verify, sizeof(seeprom))) {
-        printf("\nSEEPROM write failed!\n");
-        printf("Readback did not match!\n");
-        printf("Rename your mandatory backup to `seeprom.bin` and flash it ASAP.\n");
-
-        printf("Read back:");
-        u8* printout = (u8*)&readback_verify;
-        for (int i = 0; i < sizeof(readback_verify); i++)
-        {
-            if (i % 16 == 0) {
-                printf("\n");
-            }
-            printf("%02x ", *printout++);
-        }
-        printf("\n");
-
-        printf("Expected:");
-        printout = (u8*)&seeprom;
-        for (int i = 0; i < sizeof(seeprom); i++)
-        {
-            if (i % 16 == 0) {
-                printf("\n");
-            }
-            printf("%02x ", *printout++);
-        }
-        printf("\n");
-        has_issues = 1;
+    // Write only the boot1 slots that changed, preserving each slot's
+    // existing sector; the slot write recomputes its checksum and
+    // verifies by readback.
+    if (sync_primary &&
+        _dump_seeprom_write_boot1_slot(false, new_version_1,
+                                       seeprom_decrypted.boot1_params.sector)) {
+        printf("\nFailed to sync the primary boot1 slot.\n");
+        return;
+    }
+    if (sync_secondary &&
+        _dump_seeprom_write_boot1_slot(true, new_version_2,
+                                       seeprom_decrypted.boot1_copy_params.sector)) {
+        printf("\nFailed to sync the secondary boot1 slot.\n");
+        return;
     }
 
-    if (!crypto_decrypt_verify_seeprom_ptr(&crypt_verify, &readback_verify)) {
-        printf("\nSEEPROM CRC32s failed to verify!\n");
-        printf("This unit might not boot up without de_Fuse now...\n");
-        printf("Rename your mandatory backup to `seeprom.bin` and flash it ASAP.\n");
-        has_issues = 1;
-    }
-
-    if (!has_issues) {
-        printf("\nSuccess!\n");
-    }
-    else {
-        printf("\nDone.\n");
-    }
-    return;
-
-ret:
-    return;
+    printf("\nSuccess!\n");
 }
 
 void dump_sync_seeprom_boot1_versions(void)
@@ -775,7 +734,7 @@ static void _dump_set_sata_type(int new_sata){
 
     crypto_read_seeprom();
 
-    if (!crypto_decrypt_verify_seeprom_ptr(&seeprom_decrypted, &seeprom)) {
+    if (!crypto_decrypt_verify_seeprom_ptr(&seeprom_decrypted, &seeprom, NULL)) {
         printf("\nSEEPROM failed to verify!\n");
         printf("SEEPROM cannot be written without a valid otp.bin on defuse!\n");
         goto ret;
@@ -846,7 +805,7 @@ static void _dump_set_sata_type(int new_sata){
         has_issues = 1;
     }
 
-    if (!crypto_decrypt_verify_seeprom_ptr(&crypt_verify, &readback_verify)) {
+    if (!crypto_decrypt_verify_seeprom_ptr(&crypt_verify, &readback_verify, NULL)) {
         printf("\nSEEPROM CRC32s failed to verify!\n");
         printf("This unit might not boot up without de_Fuse now...\n");
         printf("Rename your mandatory backup to `seeprom.bin` and flash it ASAP.\n");
@@ -897,6 +856,44 @@ static void _dump_toggle_ivs(){
 ret:
     console_power_or_eject_to_return();
     return;
+}
+
+// Quick test only: overwrite the stored CRC32 of the primary boot1 slot
+// (boot1_params.crc32) with garbage, leaving the encrypted boot1_params
+// themselves untouched. Deliberately bypasses crypto_encrypt_verify_seeprom_ptr(),
+// which would reject a bad CRC. Restore via "Restore seeprom.bin" (or the
+// mandatory backup made here) to undo.
+static void dump_corrupt_primary_boot1_checksum(void)
+{
+    gfx_clear(GFX_ALL, BLACK);
+
+    u32 garbage = 0xDEADBEEF;
+    u32 original_crc = 0, readback_crc = 0;
+
+    crypto_read_seeprom();
+    original_crc = seeprom.boot1_params.crc32;
+    printf("Primary boot1 checksum: 0x%08X -> 0x%08X (garbage)\n", original_crc, garbage);
+    printf("WARNING: this corrupts the primary boot1 slot checksum in SEEPROM!\n");
+    printf("Write this value to SEEPROM?\n");
+    if (console_abort_confirmation_power_no_eject_yes()) {
+        goto ret;
+    }
+
+    if (!mandatory_seeprom_otp_backups()) {
+        printf("The mandatory SEEPROM/OTP backups are mandatory.\n");
+        goto ret;
+    }
+
+    seeprom_write(&garbage, (offsetof(seeprom_t, boot1_params) + offsetof(boot1_params_t, crc32)) / 2, sizeof(garbage) / 2);
+    udelay(10);
+    seeprom_read(&readback_crc, (offsetof(seeprom_t, boot1_params) + offsetof(boot1_params_t, crc32)) / 2, sizeof(readback_crc) / 2);
+    if (readback_crc != garbage) {
+        printf("ERROR: Readback did not match! Expected: 0x%08X, read back: 0x%08X\n", garbage, readback_crc);
+    } else {
+        printf("Success: primary boot1 checksum is now garbage (0x%08X).\n", garbage);
+    }
+ret:
+    console_power_or_eject_to_return();
 }
 
 void dump_set_sata_type(void)
@@ -978,7 +975,7 @@ void dump_restore_seeprom(void)
     fclose(f_eep);
 
     printf("Verifying seeprom.bin...\n");
-    if (!crypto_decrypt_verify_seeprom_ptr(&crypt_verify, &to_write)) {
+    if (!crypto_decrypt_verify_seeprom_ptr(&crypt_verify, &to_write, NULL)) {
         printf("\nSEEPROM failed to verify!\n");
         printf("(A valid otp.bin is required)\n");
         goto ret;
@@ -1062,7 +1059,7 @@ void dump_restore_seeprom(void)
         memcpy(&seeprom, &to_write, sizeof(to_write)); // Update RAM copy
     }
 
-    if (!crypto_decrypt_verify_seeprom_ptr(&crypt_verify, &readback_verify)) {
+    if (!crypto_decrypt_verify_seeprom_ptr(&crypt_verify, &readback_verify, NULL)) {
         printf("SEEPROM CRC32s failed to verify!\n");
         printf("This unit might not boot up without de_Fuse now...\n");
         has_issues = 1;
@@ -1536,6 +1533,203 @@ static void _dump_program_raw_block(u32 page_base, const u8 *block_buf, bool nan
     #undef PAGE_STRIDE
 }
 
+// The only boot1 locations accepted: primary = SLC block 0, secondary = SLC
+// block 1 (SEEPROM unified sectors NAND_BLOCK_COUNT and NAND_BLOCK_COUNT + 1;
+// bit 12 selects the SLC bank, the low 12 bits are the block number).
+// _dump_boot1_flash_preflight enforces these, so flashers use them directly
+// instead of resolving the SEEPROM sectors.
+#define BOOT1_PRIMARY_SECTOR   NAND_BLOCK_COUNT
+#define BOOT1_SECONDARY_SECTOR (NAND_BLOCK_COUNT + 1)
+#define BOOT1_PRIMARY_BANK     NAND_BANK_SLC
+#define BOOT1_PRIMARY_BLOCK    0
+#define BOOT1_SECONDARY_BANK   NAND_BANK_SLC
+#define BOOT1_SECONDARY_BLOCK  1
+
+static bool _dump_seeprom_unavailable_rescue()
+{
+    if (!crypto_otp_is_de_Fused)
+        return false;
+
+    printf("\nThe SEEPROM can't be decrypted (missing otp.bin?).\n");
+    printf("Its boot1 sectors and versions can neither be checked nor updated.\n");
+    printf("Flash the boot1 to the standard SLC blocks 0 and 1 WITHOUT touching\n");
+    printf("the SEEPROM? (E.g. for a freshly soldered SLC with no boot1 on it.)\n");
+    if (console_abort_confirmation_power_no_eject_yes()) {
+        printf("Refusing to flash - the SEEPROM can't be verified.\n");
+        return false;
+    }
+
+    printf("\nWARNING: the SEEPROM is NOT verified and NOT updated!\n");
+    printf("The boot1 versions recorded in it stay at their old values.\n");
+    printf("Make sure the version of the boot1 you are flashing matches the version\n");
+    printf("recorded in the SEEPROM - boot0 boots by SEEPROM version, so a mismatch\n");
+    printf("may leave the console booting the old copy.\n");
+    return true;
+}
+
+// boot0 boots the highest-version SEEPROM slot with valid crc. 
+// Returns -1 to refuse, 0 = secondary first, 1 = primary first. A bad-CRC
+// slot (bad_crc_mask 2 = primary, 4 = secondary) is ignored by boot0, so
+// flash it first, judging versions by the good slot only; likewise go
+// primary-first when the secondary is newer (a previous flash died
+// mid-way and boot0 boots the good secondary).
+static int _dump_boot1_flash_preflight(u16 image_version, int bad_crc_mask)
+{
+    u16 primary_version = seeprom_decrypted.boot1_params.version;
+    u16 secondary_version = seeprom_decrypted.boot1_copy_params.version;
+
+    u16 primary_sector = seeprom_decrypted.boot1_params.sector;
+    u16 secondary_sector = seeprom_decrypted.boot1_copy_params.sector;
+
+    if (primary_sector != BOOT1_PRIMARY_SECTOR || secondary_sector != BOOT1_SECONDARY_SECTOR) {
+        printf("SEEPROM boot1 sectors (primary 0x%04X, secondary 0x%04X) do not point to the expected SLC blocks 0 and 1 (sectors 0x%04X/0x%04X)!\n",
+               primary_sector, secondary_sector, BOOT1_PRIMARY_SECTOR, BOOT1_SECONDARY_SECTOR);
+        printf("Refusing to flash - unexpected boot1 sectors indicate something is wrong with the SEEPROM. Please ask for help.\n");
+        return -1;
+    }
+
+    if (image_version == 0 || image_version == 0xFFFF) {
+        printf("Boot1 image header version v%u is invalid (erased/uninitialized?). Refusing to flash.\n", image_version);
+        return -1;
+    }
+
+    bool primary_bad = (bad_crc_mask & 2) && !(bad_crc_mask & 4);
+    bool secondary_bad = (bad_crc_mask & 4) && !(bad_crc_mask & 2);
+
+    // boot0 ignores a bad-checksum slot, so only the good slot's version
+    // can be downgraded from (or upgraded past).
+    u16 highest_version = primary_bad ? secondary_version
+                       : secondary_bad ? primary_version
+                       : secondary_version > primary_version ? secondary_version : primary_version;
+    const char *highest_slot = primary_bad ? "secondary"
+                            : secondary_bad ? "primary"
+                            : secondary_version > primary_version ? "secondary" : "primary";
+
+    if (image_version < highest_version) {
+        printf("WARNING: downgrading boot1 from v%u (%s) to v%u.\n", highest_version, highest_slot, image_version);
+    }
+
+    if (primary_bad) {
+        printf("Primary boot1 slot has a bad checksum - flashing the primary first, so a good slot stays enabled.\n");
+        return 1;
+    }
+    if (secondary_bad) {
+        printf("Secondary boot1 slot has a bad checksum - flashing the secondary first, so a good slot stays enabled.\n");
+        return 0;
+    }
+    if (secondary_version > primary_version) {
+        // Resuming a flash that stopped after the secondary was updated:
+        // boot0 boots the (good) secondary, so the primary is safe to
+        // erase first. Re-flashing the secondary first would erase the
+        // copy currently in use.
+        printf("SEEPROM secondary boot1 version v%u is newer than primary v%u - flashing the primary first.\n", secondary_version, primary_version);
+        return 1;
+    } else if (image_version == highest_version) {
+        printf("Boot1 image version v%u matches the highest SEEPROM version - only copies that differ from the image will be flashed.\n", image_version);
+    }
+
+    return 0;
+}
+
+// Whether SLC block `block` already holds the boot1 image. Only the
+// first BOOT1_MAX_PAGE/2 pages are meaningful - boot1 only reads the
+// first 64 KiB, the rest of the block is padding - so mismatches there
+// (and in the spare/ECC area) are ignored. Returns false on any
+// meaningful mismatch or uncorrectable ECC.
+static bool _dump_boot1_block_matches(u32 block, const u8 *image, bool is_raw)
+{
+    #define PAGE_STRIDE (PAGE_SIZE + PAGE_SPARE_SIZE)
+    nand_initialize(NAND_BANK_SLC);
+    for (u32 page = 0; page < BOOT1_MAX_PAGE / 2; page++) {
+        if (nand_read_page(block * BLOCK_PAGES + page, nand_page_buf, nand_ecc_buf) ||
+            nand_correct(block * BLOCK_PAGES + page, nand_page_buf, nand_ecc_buf) == NAND_ECC_UNCORRECTABLE) {
+            return false;
+        }
+        const u8 *expected = is_raw ? image + page * PAGE_STRIDE : image + page * PAGE_SIZE;
+        if (memcmp(nand_page_buf, expected, PAGE_SIZE)) {
+            return false;
+        }
+    }
+    return true;
+    #undef PAGE_STRIDE
+}
+
+
+// Disable a boot1 slot by writing all 0xFFFF to its 16 SEEPROM bytes
+static int _dump_seeprom_disable_boot1_slot(bool secondary)
+{
+    static const u16 erased[8] = { 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
+                                   0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF };
+    u16 readback[8];
+    int slot_offset = secondary ? offsetof(seeprom_t, boot1_copy_params) / 2
+                                : offsetof(seeprom_t, boot1_params) / 2;
+    seeprom_write((void *)erased, slot_offset, 8);
+    udelay(10);
+    seeprom_read(readback, slot_offset, 8);
+    if (memcmp(readback, erased, sizeof(erased))) {
+        printf("SEEPROM erase failed! Readback did not match!\n");
+        return -1;
+    }
+    return 0;
+}
+
+// (Re-)write a boot1 slot from scratch - only call this after the block
+// was flashed and verified to match the image. All fields are set
+// canonically (version, given sector, zeroed padding) and the
+// checksum is recomputed. Only this slot's 16 bytes are written.
+// Returns 0 on success, -1 on failure.
+static int _dump_seeprom_write_boot1_slot(bool secondary, u16 new_version, u16 sector)
+{
+    seeprom_t readback_verify;
+
+    boot1_params_t *params = secondary ? &seeprom_decrypted.boot1_copy_params
+                                       : &seeprom_decrypted.boot1_params;
+    params->version = new_version;
+    params->sector = sector;
+    memset(params->empty, 0, sizeof(params->empty));
+    params->crc32 = crc32(params, 0xC);
+
+    crypto_encrypt_seeprom_slot(&seeprom, &seeprom_decrypted, secondary);
+
+    int slot_offset = secondary ? offsetof(seeprom_t, boot1_copy_params) / 2
+                                : offsetof(seeprom_t, boot1_params) / 2;
+    const void *slot = secondary ? (const void *)&seeprom.boot1_copy_params
+                                 : (const void *)&seeprom.boot1_params;
+    // Skip the write entirely when the hardware already holds exactly
+    // these encrypted bytes (e.g. block matched and slot was already
+    // canonical with a good checksum).
+    u16 current[8];
+    seeprom_read(current, slot_offset, 8);
+    if (!memcmp(current, slot, 16))
+        return 0;
+    seeprom_write((void *)slot, slot_offset, 8);
+    udelay(10);
+    seeprom_read(&readback_verify, 0, sizeof(readback_verify) / 2);
+    // Only the written slot is encrypted in &seeprom; the other slot
+    // still holds decrypted plaintext there.
+    if (secondary ? memcmp(&readback_verify.boot1_copy_params, &seeprom.boot1_copy_params, 16)
+                  : memcmp(&readback_verify.boot1_params, &seeprom.boot1_params, 16)) {
+        printf("SEEPROM write failed! Readback did not match!\n");
+        printf("Rename your mandatory backup to `seeprom.bin` and flash it ASAP.\n");
+        return -1;
+    }
+    return 0;
+}
+
+
+// Flash one boot1 copy (one NAND block) through ISFS with readback verify.
+// The target bank/block comes from the SEEPROM, not from the menu selection.
+// No HMAC: stock boot1 spares carry no HMAC, only ECC.
+static int _dump_flash_boot1_block(u32 bank, u32 block, const u8 *file_buf)
+{
+    isfs_ctx* ctx = (bank == NAND_BANK_SLC) ? isfs_get_volume(ISFSVOL_SLC)
+                                            : isfs_get_volume(ISFSVOL_SLCCMPT);
+    if (!ctx) return -1;
+    return isfs_write_volume(ctx, block * BLOCK_CLUSTERS, BLOCK_CLUSTERS,
+                             ISFSVOL_FLAG_READBACK, NULL, (u8*)file_buf);
+}
+
+
 int _dump_restore_slc_raw(u32 bank, bool nand_test)
 {
     int ret = 0;
@@ -1551,30 +1745,9 @@ int _dump_restore_slc_raw(u32 bank, bool nand_test)
         return -1;
     }
 
-    isfs_ctx *ctx = NULL;
-    bool protect_isfshax = false;
     const char* name = NULL;
-    u32 boot1_page = 0, boot1_copy_page = 0;
     switch(bank) {
-        case NAND_BANK_SLC: name = "SLC";
-        isfs_init(ISFSVOL_SLC);
-        if(!isfs_slc_has_isfshax_installed() && !crypto_otp_is_de_Fused && !main_loaded_from_ptb){
-            printf("SLC Restore not allowed!\nNeither ISFShax nor defuse is detected\nSLC restore could brick the consolse.\n");
-            return -5;
-        }
-        if(!crypto_otp_is_de_Fused && !main_loaded_from_ptb){
-            printf("Defuse not detected. boot1 and ISFShax superblocks will be protected during restore\nISFShax Superblocks: ");
-            ctx = isfs_get_volume(ISFSVOL_SLC);
-            for(int i = 0; i<ISFSHAX_REDUNDANCY; i++)
-                printf("%u ", ctx->isfshax_slots[i]);
-            printf("\n");
-            protect_isfshax = true;
-            boot1_page = (seeprom_decrypted.boot1_params.sector & 0xFFF) * 0x40;
-            boot1_copy_page = (seeprom_decrypted.boot1_copy_params.sector & 0xFFF) * 0x40;
-            printf("boot1 pages: 0x%lX and 0x%lX\n", boot1_page, boot1_copy_page);
-        }
-
-        break;
+        case NAND_BANK_SLC: name = "SLC"; break;
         case NAND_BANK_SLCCMPT: name = "SLCCMPT"; break;
         default: return -2;
     }
@@ -1594,19 +1767,56 @@ int _dump_restore_slc_raw(u32 bank, bool nand_test)
         return -3;
     }
 
+    u64 nand_file_size = f_size(&file);
+    u64 nand_file_size_expected = NAND_MAX_PAGE * PAGE_STRIDE;
+    if (nand_file_size != nand_file_size_expected) {
+        f_close(&file);
+        printf("Invalid file size! Expected 0x%llx, got 0x%llx.\n", nand_file_size_expected, nand_file_size);
+        return -3;
+    }
+
+    isfs_ctx *ctx = NULL;
+    bool protect_isfshax = false;
+    u32 boot1_page = 0, boot1_copy_page = 0;
+    if (bank == NAND_BANK_SLC) {
+        isfs_init(ISFSVOL_SLC);
+        if(!isfs_slc_has_isfshax_installed() && !crypto_otp_is_de_Fused && !main_loaded_from_ptb){
+            printf("SLC Restore not allowed!\nNeither ISFShax nor defuse is detected\nSLC restore could brick the consolse.\n");
+            f_close(&file);
+            return -5;
+        }
+        if(!crypto_otp_is_de_Fused && !main_loaded_from_ptb){
+            printf("Defuse not detected. boot1 and ISFShax superblocks will be protected during restore\nISFShax Superblocks: ");
+            ctx = isfs_get_volume(ISFSVOL_SLC);
+            for(int i = 0; i<ISFSHAX_REDUNDANCY; i++)
+                printf("%u ", ctx->isfshax_slots[i]);
+            printf("\n");
+            protect_isfshax = true;
+            u16 boot1_sector = seeprom_decrypted.boot1_params.sector;
+            u16 boot1_copy_sector = seeprom_decrypted.boot1_copy_params.sector;
+            boot1_page = (boot1_sector & 0xFFF) * 0x40;
+            boot1_copy_page = (boot1_copy_sector & 0xFFF) * 0x40;
+            printf("boot1 sectors: 0x%04X and 0x%04X (pages: 0x%X and 0x%X)\n",
+                   boot1_sector, boot1_copy_sector, boot1_page, boot1_copy_page);
+            // boot1 uses unified addressing where SLCCMPT comes first, so SLC
+            // block N is at sector NAND_BLOCK_COUNT + N. Both copies are expected
+            // in the first two blocks of SLC. Anything else (e.g. pointing into
+            // SLCCMPT) means we would protect the wrong blocks, so refuse.
+            if (boot1_sector < NAND_BLOCK_COUNT || boot1_sector >= NAND_BLOCK_COUNT + ISFS_BOOT1_BLOCKS ||
+                boot1_copy_sector < NAND_BLOCK_COUNT || boot1_copy_sector >= NAND_BLOCK_COUNT + ISFS_BOOT1_BLOCKS) {
+                f_close(&file);
+                printf("boot1 sectors 0x%04X and 0x%04X are not in the first two blocks of SLC, refusing restore!\n",
+                       boot1_sector, boot1_copy_sector);
+                return -8;
+            }
+        }
+    }
+
     fres = f_read(&file, file_buf, PAGE_STRIDE, &btx);
     if(fres != FR_OK || btx != PAGE_STRIDE) {
         f_close(&file);
         printf("Failed to read %s (%d).\n", path, fres);
         return -4;
-    }
-
-    u64 nand_file_size_expected = NAND_MAX_PAGE * PAGE_STRIDE;
-    u64 nand_file_size = f_size(&file);
-    if (nand_file_size != nand_file_size_expected) {
-        f_close(&file);
-        printf("Invalid file size! Expected 0x%llx, got 0x%llx.\n", nand_file_size_expected, nand_file_size);
-        return -3;
     }
 
     u32 total_pages = NAND_MAX_PAGE;
@@ -1711,95 +1921,17 @@ int _dump_restore_slc_raw(u32 bank, bool nand_test)
     }
     printf("%u pages failed to program\n", program_failed);
 
-    _dump_sync_seeprom_boot1_versions();
+    if (bank == NAND_BANK_SLC)
+        _dump_sync_seeprom_boot1_versions();
 
     return ret;
 
     #undef FILE_BUF_SIZE
     #undef PAGE_STRIDE
 }
-int _dump_restore_boot1_raw(u32 bank)
-{
-    int ret = 0;
-    int boot1_is_half = 0;
-
-    #define PAGE_STRIDE (PAGE_SIZE + PAGE_SPARE_SIZE)
-    #define FILE_BUF_SIZE (BLOCK_PAGES * PAGE_STRIDE)
-
-    static u8 file_buf[FILE_BUF_SIZE];
-
-    sdcard_ack_card();
-    if(sdcard_check_card() != SDMMC_INSERTED) {
-        printf("SD card is not initialized.\n");
-        return -1;
-    }
-
-    const char* name = NULL;
-    switch(bank) {
-        case NAND_BANK_SLC: name = "SLC"; break;
-        case NAND_BANK_SLCCMPT: name = "SLCCMPT"; break;
-        default: return -2;
-    }
-
-    char path[64] = {0};
-    sprintf(path, "BOOT1_%s.RAW", name);
-
-    // Make sure the user is dedicated (and require a difficult button press)
-    smc_get_events(); // Eat all existing events
-    printf("Write sdmc:/%s to %s?\n", path, name);
-    if (console_abort_confirmation_power_no_eject_yes()) return 0;
-
-    FIL file = {0}; FRESULT fres = 0; UINT btx = 0;
-    fres = f_open(&file, path, FA_READ);
-    if(fres != FR_OK) {
-        printf("Failed to open %s (%d).\n", path, fres);
-        return -3;
-    }
-
-    u64 nand_file_size_expected = BOOT1_MAX_PAGE * PAGE_STRIDE;
-    u64 nand_file_size = f_size(&file);
-    if (nand_file_size != nand_file_size_expected && nand_file_size * 2 == nand_file_size_expected) {
-        nand_file_size_expected /= 2;
-        boot1_is_half = 1;
-    }
-    if (nand_file_size != nand_file_size_expected) {
-        f_close(&file);
-        printf("Invalid file size! Expected 0x%llx, got 0x%llx.\n", nand_file_size_expected, nand_file_size);
-        return -3;
-    }
-
-    u32 total_pages = boot1_is_half ? BOOT1_MAX_PAGE / 2 : BOOT1_MAX_PAGE;
-    memset(file_buf, 0xFF, FILE_BUF_SIZE);
-    fres = f_read(&file, file_buf, total_pages * PAGE_STRIDE, &btx);
-    f_close(&file);
-    if(fres != FR_OK || btx != total_pages * PAGE_STRIDE) {
-        printf("Failed to read %s (%d).\n", path, fres);
-        return -4;
-    }
-
-    if (!_dump_check_boot1_allowed(file_buf, true)) {
-        return -6;
-    }
-
-    printf("Initializing %s...\n", name);
-    nand_initialize(bank);
-
-    u32 dummy = 0;
-    _dump_program_raw_block(0, file_buf, false, &dummy, &dummy, &dummy, &dummy);
-    _dump_program_raw_block(BLOCK_PAGES, file_buf, false, &dummy, &dummy, &dummy, &dummy);
-
-    _dump_sync_seeprom_boot1_versions();
-
-    return ret;
-
-    #undef FILE_BUF_SIZE
-    #undef PAGE_STRIDE
-}
-
 int _dump_restore_boot1_img(u32 bank)
 {
     int ret = 0;
-    int boot1_is_half = 0;
 
     #define FILE_BUF_SIZE (BLOCK_PAGES * PAGE_SIZE)
 
@@ -1812,15 +1944,12 @@ int _dump_restore_boot1_img(u32 bank)
     }
 
     const char* name = NULL;
-    isfs_ctx *ctx;
     switch(bank) {
         case NAND_BANK_SLC:
             name = "SLC";
-            ctx = isfs_get_volume(ISFSVOL_SLC);
             break;
         case NAND_BANK_SLCCMPT:
             name = "SLCCMPT";
-            ctx = isfs_get_volume(ISFSVOL_SLCCMPT);
             break;
         default: return -2;
     }
@@ -1830,7 +1959,7 @@ int _dump_restore_boot1_img(u32 bank)
 
     // Make sure the user is dedicated (and require a difficult button press)
     smc_get_events(); // Eat all existing events
-    printf("Write sdmc:/%s to %s?\n", path, name);
+    printf("Write sdmc:/%s to %s boot1?\n", path, name);
     if (console_abort_confirmation_power_no_eject_yes()) return 0;
 
     FIL file = {0}; FRESULT fres = 0; UINT btx = 0;
@@ -1840,48 +1969,121 @@ int _dump_restore_boot1_img(u32 bank)
         return -3;
     }
 
-    u64 nand_file_size_expected = BOOT1_MAX_PAGE * PAGE_SIZE;
-    u64 nand_file_size = f_size(&file);
-    if (nand_file_size != nand_file_size_expected && nand_file_size * 2 == nand_file_size_expected) {
-        nand_file_size_expected /= 2;
-        boot1_is_half = 1;
-    }
-    if (nand_file_size != nand_file_size_expected) {
+    // boot1 only reads the first 64KiB, so the image must not be larger.
+    // Unpadded images are fine - the rest of the block is zero-filled below.
+    u64 boot1_file_size = f_size(&file);
+    u64 boot1_file_size_max = (BOOT1_MAX_PAGE / 2) * PAGE_SIZE;
+    if (boot1_file_size == 0 || boot1_file_size > boot1_file_size_max) {
         f_close(&file);
-        printf("Invalid file size! Expected 0x%llx, got 0x%llx.\n", nand_file_size_expected, nand_file_size);
+        printf("Invalid file size! Expected 1 to 0x%llx bytes (boot1 only reads the first 64KiB), got 0x%llx.\n", boot1_file_size_max, boot1_file_size);
         return -3;
     }
 
-    const u32 total_pages = boot1_is_half ? BOOT1_MAX_PAGE / 2 : BOOT1_MAX_PAGE;
-    memset(file_buf, 0xFF, FILE_BUF_SIZE);
-    fres = f_read(&file, file_buf, total_pages * PAGE_SIZE, &btx);
+    // Stock boot1 blocks have their unused pages zero-filled, not erased (0xFF)
+    memset(file_buf, 0x00, FILE_BUF_SIZE);
+    fres = f_read(&file, file_buf, boot1_file_size, &btx);
     f_close(&file);
-    if(fres != FR_OK || btx != total_pages * PAGE_SIZE) {
+    if(fres != FR_OK || btx != boot1_file_size) {
         printf("Failed to read %s (%d).\n", path, fres);
         return -4;
+    }
+
+    if (bank == NAND_BANK_SLCCMPT) {
+        // SLCCMPT boot1 is much less critical: it only ever gets our custom boot1
+        // flashed for defuse, and it doesn't need to match anything in the SEEPROM.
+        printf("Flashing custom boot1 to SLCCMPT blocks 0 and 1...\n");
+        if (_dump_flash_boot1_block(NAND_BANK_SLCCMPT, 0, file_buf)) {
+            printf("Failed to flash SLCCMPT boot1!\n");
+            return -9;
+        }
+        printf("Done!\n");
+        return ret;
     }
 
     if (!_dump_check_boot1_allowed(file_buf, false)) {
         return -6;
     }
 
-    printf("Initializing %s...\n", name);
+    // SLC boot1: this is what boot0 boots (defuse/PTB only change how minute
+    //  itself gets run). Both copies always go to BOOT1_PRIMARY_* /
+    //  BOOT1_SECONDARY_*; the preflight enforces that in the SEEPROM.
+    ancast_header* hdr = (ancast_header*)(file_buf + 0x1A0);
+    u16 image_version = hdr->version & 0xFFFF;
 
-    u32 program_failed = 0;
-    for(u32 copy = 0; copy < 2; copy++){
-        u32 target_cluster = copy * BLOCK_CLUSTERS;
-        isfs_hmac_meta seed = { .cluster = target_cluster };
-        int res = isfs_write_volume(ctx, target_cluster, BLOCK_CLUSTERS, ISFSVOL_FLAG_HMAC | ISFSVOL_FLAG_READBACK, &seed, file_buf);
-        if(res){
-            printf("Failed to program block: 0x%05lX\n", target_cluster / BLOCK_CLUSTERS);
-            program_failed++;
+    printf("Reading SEEPROM...\n");
+    crypto_read_seeprom();
+    // Verify tolerates one bad boot1 checksum (reported via bad_crc_mask:
+    // 2 = primary, 4 = secondary); the preflight flashes that ignored
+    // slot first. A bad mask without verification means the decryption
+    // itself can't be trusted, so it falls through to the rescue below.
+    int bad_crc_mask = 0;
+    bool seeprom_verified = crypto_decrypt_verify_seeprom_ptr(&seeprom_decrypted, &seeprom, &bad_crc_mask);
+    if (bad_crc_mask && seeprom_verified)
+        printf("WARNING: a boot1 slot in the SEEPROM has a bad checksum. It will only be re-enabled after its block is flashed and verified.\n");
+
+    bool seeprom_touched = true;
+    int flash_mode = 0;
+    if (seeprom_verified) {
+        flash_mode = _dump_boot1_flash_preflight(image_version, bad_crc_mask);
+        if (flash_mode < 0) {
+            return -7;
         }
+    } else if (_dump_seeprom_unavailable_rescue()) {
+        // SEEPROM unavailable: flash to the standard blocks, don't touch it.
+        seeprom_touched = false;
+    } else {
+        return -7;
     }
 
-    printf("%u blocks failed to program\n", program_failed);
+    printf("Flashing boot1 v%u from sdmc:/%s\n", image_version, path);
+    printf("Secondary copy: SLC block %u\n", BOOT1_SECONDARY_BLOCK);
+    printf("Primary copy:   SLC block %u\n", BOOT1_PRIMARY_BLOCK);
 
-    _dump_sync_seeprom_boot1_versions();
+    // 1. Mandatory SEEPROM/OTP backup BEFORE touching NAND: if a later step
+    //    fails, the SEEPROM can be restored from this backup.
+    if (seeprom_touched && !mandatory_seeprom_otp_backups()) {
+        printf("The mandatory SEEPROM/OTP backups are mandatory.\n");
+        return -8;
+    }
 
+    // 2-5. Flash one copy, then promote its SEEPROM slot, before touching the
+    // other copy (see the raw-partial restore for the invariant). Normally
+    // secondary first; when the secondary is already newer (flash_mode 1)
+    // primary first. A copy that already matches the image (padding
+    // ignored) is not rewritten and its slot is not disabled, but the
+    // slot is still synced below if it does not already hold the
+    // canonical encrypted bytes (enable read-backs and skips then).
+    bool secondary = (flash_mode == 0);
+    for (int i = 0; i < 2; i++) {
+        u32 block = secondary ? BOOT1_SECONDARY_BLOCK : BOOT1_PRIMARY_BLOCK;
+        if (_dump_boot1_block_matches(block, file_buf, false)) {
+            printf("%s boot1 copy already matches the image, skipping.\n", secondary ? "secondary" : "primary");
+        } else {
+            // Erase the slot first so boot0 ignores it and falls back to
+            // the other copy while this block is rewritten.
+            if (seeprom_touched && _dump_seeprom_disable_boot1_slot(secondary)) {
+                return -9;
+            }
+            printf("Flashing %s boot1 copy...\n", secondary ? "secondary" : "primary");
+            if (_dump_flash_boot1_block(bank, block, file_buf) ||
+                !_dump_boot1_block_matches(block, file_buf, false)) {
+                printf("Failed to flash/verify the %s boot1 copy - slot left disabled.\n", secondary ? "secondary" : "primary");
+                return -9;
+            }
+        }
+        // Only enable the slot once its block is known-good.
+        if (seeprom_touched) {
+            if (_dump_seeprom_write_boot1_slot(secondary, image_version,
+                                               secondary ? BOOT1_SECONDARY_SECTOR : BOOT1_PRIMARY_SECTOR)) {
+                return -9;
+            }
+        } else {
+            printf("Skipping SEEPROM version update.\n");
+        }
+        secondary = !secondary;
+    }
+
+    printf("Done!\n");
     return ret;
 
     #undef FILE_BUF_SIZE
@@ -2238,50 +2440,16 @@ slc_exit:
     console_power_to_exit();
 }
 
-void dump_restore_boot1_raw(void)
-{
-    int res = 0;
-
-    gfx_clear(GFX_ALL, BLACK);
-    printf("Restoring BOOT1_SLC.RAW...\n");
-
-    res = _dump_restore_boot1_raw(NAND_BANK_SLC);
-    if(res) {
-        printf("Failed to restore BOOT1_SLC.RAW (%d)!\n", res);
-        goto slc_exit;
-    }
-
-slc_exit:
-    console_power_to_exit();
-}
-
-void dump_restore_boot1_vwii_raw(void)
-{
-    int res = 0;
-
-    gfx_clear(GFX_ALL, BLACK);
-    printf("Restoring BOOT1_SLCCMPT.RAW...\n");
-
-    res = _dump_restore_boot1_raw(NAND_BANK_SLCCMPT);
-    if(res) {
-        printf("Failed to restore BOOT1_SLCCMPT.RAW (%d)!\n", res);
-        goto slc_exit;
-    }
-
-slc_exit:
-    console_power_to_exit();
-}
-
 void dump_restore_boot1_img(void)
 {
     int res = 0;
 
     gfx_clear(GFX_ALL, BLACK);
-    printf("Restoring BOOT1_SLC.IMG...\n");
+    printf("Flashing boot1_slc.img...\n");
 
     res = _dump_restore_boot1_img(NAND_BANK_SLC);
     if(res) {
-        printf("Failed to restore BOOT1_SLC.IMG (%d)!\n", res);
+        printf("Failed to flash boot1_slc.img (%d)!\n", res);
         goto slc_exit;
     }
 
@@ -2294,11 +2462,11 @@ void dump_restore_boot1_vwii_img(void)
     int res = 0;
 
     gfx_clear(GFX_ALL, BLACK);
-    printf("Restoring BOOT1_SLCCMPT.IMG...\n");
+    printf("Flashing boot1_slccmpt.img...\n");
 
     res = _dump_restore_boot1_img(NAND_BANK_SLCCMPT);
     if(res) {
-        printf("Failed to restore BOOT1_SLCCMPT.IMG (%d)!\n", res);
+        printf("Failed to flash boot1_slccmpt.img (%d)!\n", res);
         goto slc_exit;
     }
 
@@ -2406,9 +2574,9 @@ void dump_erase_slc(void){
     // skip the first two blocks, as they contain boot1 and boot1 copy
     for(u32 page = 2*BLOCK_PAGES; page < NAND_MAX_PAGE; page += BLOCK_PAGES){
         if((page & 0xFFF) == 0)
-            printf("Erase 0x%05lx/%05x\n", page, NAND_MAX_PAGE);
+            printf("Erase 0x%05x/%05x\n", page, NAND_MAX_PAGE);
         if(nand_erase_block(page) < 0)
-            printf("Failed to erase block 0x%lx\n", page / BLOCK_PAGES);
+            printf("Failed to erase block 0x%x\n", page / BLOCK_PAGES);
     }
 
     printf("SLC erase complete!\n");
@@ -2445,7 +2613,7 @@ static void dump_format_slc(void)
     int boot_block_count = 0;
     seeprom_t decrypted;
     crypto_read_seeprom();
-    if(crypto_decrypt_verify_seeprom_ptr(&decrypted, &seeprom)){
+    if(crypto_decrypt_verify_seeprom_ptr(&decrypted, &seeprom, NULL)){
         u16 sectors[2] = {decrypted.boot1_params.sector, decrypted.boot1_copy_params.sector};
         for(int i = 0; i < 2; i++){
             u32 block = sectors[i] & 0xFFF;

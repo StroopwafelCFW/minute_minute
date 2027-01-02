@@ -33,7 +33,7 @@ CFLAGS			:=	-g -std=c11 -Os \
 					-fomit-frame-pointer -fdata-sections -ffunction-sections \
 					$(ARCH) -nostartfiles
 
-CFLAGS			+=	$(INCLUDE) -D_GNU_SOURCE -DMINUTE_BOOT1 -DMINUTE_HEADLESS -fno-builtin-printf -Wno-nonnull -Werror=implicit
+CFLAGS			+=	$(INCLUDE) -D_GNU_SOURCE -DMINUTE_BOOT1 -DMINUTE_HEADLESS -fno-builtin-printf -Wno-nonnull -Werror=implicit $(EXTRA_CFLAGS)
 
 CXXFLAGS		:=	$(CFLAGS) -fno-rtti -fno-exceptions
 
